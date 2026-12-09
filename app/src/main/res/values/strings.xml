@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">ClipFetch</string>
+    <string name="nav_home">Unduh</string>
+    <string name="nav_library">Riwayat</string>
+    <string name="nav_settings">Setelan</string>
+    <string name="hero_badge">TANPA WATERMARK • MULTI-THREAD</string>
+    <string name="hero_title">Simpan Video &amp; Audio Sekejap</string>
+    <string name="hero_subtitle">TikTok, Instagram, X, Reddit, dan tautan media langsung dalam MP4 HD atau audio MP3.</string>
+    <string name="link_input_hint">Tempel tautan TikTok, IG, X, atau MP4…</string>
+    <string name="action_paste">Tempel</string>
+    <string name="action_clear">Hapus</string>
+    <string name="action_analyze">Analisis Tautan</string>
+    <string name="action_fast_download">Unduh Cepat Sekarang</string>
+    <string name="resolving_link">Mengambil metadata &amp; daftar kualitas…</string>
+    <string name="supported_platforms_label">Platform Didukung</string>
+    <string name="section_video_quality">Kualitas Video (MP4)</string>
+    <string name="section_audio_quality">Kualitas Audio (MP3 / M4A)</string>
+    <string name="badge_no_watermark">Tanpa Watermark</string>
+    <string name="badge_hd">HD</string>
+    <string name="library_title">Riwayat Unduhan</string>
+    <string name="library_empty_title">Belum Ada Unduhan</string>
+    <string name="library_empty_subtitle">Tempel tautan dari TikTok, Instagram, atau X di tab Unduh untuk mulai menyimpan video dan audio.</string>
+    <string name="settings_title">Pengaturan Mesin</string>
+</resources>
