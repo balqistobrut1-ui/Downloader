@@ -120,7 +120,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun analyzeLink(overrideUrl: String? = null) {
         val target = (overrideUrl ?: _homeState.value.linkInput).trim()
         if (target.isBlank()) {
-            showMessage("Tempel tautan video terlebih dahulu.")
+            showMessage("Tempel tautan terlebih dahulu.")
             return
         }
 
@@ -131,11 +131,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = repository.resolveLink(target, currentSettings.customCobaltUrl)
             result.fold(
                 onSuccess = { media ->
-                    val preferredFormat = when {
-                        currentSettings.defaultFormat == MediaFormat.MP3 && media.audioOptions.isNotEmpty() -> MediaFormat.MP3
-                        media.videoOptions.isNotEmpty() -> MediaFormat.MP4
-                        else -> MediaFormat.MP3
-                    }
+                    val preferredFormat = pickBestFormat(media, currentSettings.defaultFormat)
                     val defaultOption = pickDefaultOption(
                         media = media,
                         format = preferredFormat,
@@ -167,7 +163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun quickFastDownload() {
         val target = _homeState.value.linkInput.trim()
         if (target.isBlank()) {
-            showMessage("Tempel tautan video terlebih dahulu.")
+            showMessage("Tempel tautan terlebih dahulu.")
             return
         }
 
@@ -178,11 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = repository.resolveLink(target, currentSettings.customCobaltUrl)
             result.fold(
                 onSuccess = { media ->
-                    val preferredFormat = when {
-                        currentSettings.defaultFormat == MediaFormat.MP3 && media.audioOptions.isNotEmpty() -> MediaFormat.MP3
-                        media.videoOptions.isNotEmpty() -> MediaFormat.MP4
-                        else -> MediaFormat.MP3
-                    }
+                    val preferredFormat = pickBestFormat(media, currentSettings.defaultFormat)
                     val bestOption = pickDefaultOption(
                         media = media,
                         format = preferredFormat,
@@ -197,7 +189,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             selectedQualityId = bestOption?.id
                         )
                     }
-                    if (bestOption != null) {
+                    if (preferredFormat == MediaFormat.IMAGE && media.imageOptions.size > 1) {
+                        media.imageOptions.forEach { imgOpt ->
+                            repository.startDownload(
+                                media = media,
+                                option = imgOpt,
+                                multiThread = currentSettings.multiThreadFastDownload,
+                                threadCount = currentSettings.threadCount
+                            )
+                        }
+                        showMessage("Mengunduh cepat ${media.imageOptions.size} foto sekaligus...")
+                    } else if (bestOption != null) {
                         repository.startDownload(
                             media = media,
                             option = bestOption,
@@ -249,11 +251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _homeState.value.resolveState
         if (state !is ResolveState.Success) return
         val media = state.media
-        val options = if (_homeState.value.selectedFormat == MediaFormat.MP4) {
-            media.videoOptions
-        } else {
-            media.audioOptions
-        }
+        val options = media.optionsFor(_homeState.value.selectedFormat)
         val chosen = options.firstOrNull { it.id == _homeState.value.selectedQualityId }
             ?: options.firstOrNull()
         if (chosen == null) {
@@ -268,6 +266,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             threadCount = currentSettings.threadCount
         )
         showMessage("Mengunduh ${chosen.label} (${chosen.fileExtension.uppercase()})...")
+    }
+
+    fun downloadAllImages() {
+        val state = _homeState.value.resolveState
+        if (state !is ResolveState.Success) return
+        val media = state.media
+        if (media.imageOptions.isEmpty()) return
+        val currentSettings = settings.value
+        media.imageOptions.forEach { opt ->
+            repository.startDownload(
+                media = media,
+                option = opt,
+                multiThread = currentSettings.multiThreadFastDownload,
+                threadCount = currentSettings.threadCount
+            )
+        }
+        showMessage("Mengunduh ${media.imageOptions.size} gambar sekaligus...")
     }
 
     fun cancelDownload(id: String) {
@@ -295,7 +310,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _homeState.update { it.copy(snackbarMessage = msg) }
     }
 
-    // Settings mutators
     fun updateDefaultFormat(format: MediaFormat) = viewModelScope.launch {
         preferencesRepository.setDefaultFormat(format)
     }
@@ -325,12 +339,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         preferencesRepository.setThemeMode(mode)
     }
 
+    private fun pickBestFormat(media: ResolvedMedia, userDefault: MediaFormat): MediaFormat {
+        if (media.optionsFor(userDefault).isNotEmpty()) return userDefault
+        return when {
+            media.videoOptions.isNotEmpty() -> MediaFormat.MP4
+            media.imageOptions.isNotEmpty() -> MediaFormat.IMAGE
+            media.livePhotoOptions.isNotEmpty() -> MediaFormat.LIVE_PHOTO
+            else -> MediaFormat.MP3
+        }
+    }
+
     private fun pickDefaultOption(
         media: ResolvedMedia,
         format: MediaFormat,
         preferHd: Boolean
     ): QualityOption? {
-        val list = if (format == MediaFormat.MP4) media.videoOptions else media.audioOptions
+        val list = media.optionsFor(format)
         if (list.isEmpty()) return null
         return if (preferHd) {
             list.firstOrNull { it.isNoWatermark && it.isRecommended }

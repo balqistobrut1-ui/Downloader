@@ -1,6 +1,6 @@
 {
   "name": "ClipFetch",
-  "description": "Pengunduh video MP4 dan audio MP3 cepat tanpa watermark untuk TikTok, Instagram, X, dan media sosial lainnya.",
+  "description": "Pengunduh video MP4, audio MP3, gambar HD, dan Foto Live cepat tanpa watermark untuk TikTok, Instagram, X, dan media sosial lainnya.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

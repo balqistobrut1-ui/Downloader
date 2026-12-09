@@ -21,6 +21,8 @@ class ExampleUnitTest {
         assertEquals(SocialPlatform.X_TWITTER, MediaResolver.detectPlatform("https://x.com/user/status/123456"))
         assertEquals(SocialPlatform.REDDIT, MediaResolver.detectPlatform("https://www.reddit.com/r/videos/comments/abc/test/"))
         assertEquals(SocialPlatform.DIRECT_MEDIA, MediaResolver.detectPlatform("https://cdn.example.com/clip.mp4"))
+        assertEquals(SocialPlatform.DIRECT_MEDIA, MediaResolver.detectPlatform("https://cdn.example.com/photo.jpg"))
+        assertEquals(SocialPlatform.DIRECT_MEDIA, MediaResolver.detectPlatform("https://cdn.example.com/anim.gif"))
     }
 
     @Test

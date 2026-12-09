@@ -14,14 +14,17 @@ enum class SocialPlatform(val displayName: String, val shortLabel: String) {
 }
 
 enum class MediaFormat(val label: String) {
-    MP4("MP4 Video"),
-    MP3("MP3 / Audio")
+    MP4("Video MP4"),
+    MP3("Audio MP3"),
+    IMAGE("Gambar / Foto"),
+    LIVE_PHOTO("Foto Live")
 }
 
 enum class DownloadStatus {
     QUEUED,
     DOWNLOADING,
     EXTRACTING_AUDIO,
+    BUILDING_LIVE_PHOTO,
     COMPLETED,
     FAILED,
     CANCELLED
@@ -44,6 +47,8 @@ data class QualityOption(
     val estimatedSizeBytes: Long? = null,
     val isNoWatermark: Boolean = true,
     val requiresAudioExtraction: Boolean = false,
+    val stillImageUrlForLivePhoto: String? = null,
+    val previewUrl: String? = null,
     val isRecommended: Boolean = false
 )
 
@@ -55,11 +60,20 @@ data class ResolvedMedia(
     val authorHandle: String? = null,
     val thumbnailUrl: String? = null,
     val durationSeconds: Int? = null,
-    val videoOptions: List<QualityOption>,
-    val audioOptions: List<QualityOption>,
+    val videoOptions: List<QualityOption> = emptyList(),
+    val audioOptions: List<QualityOption> = emptyList(),
+    val imageOptions: List<QualityOption> = emptyList(),
+    val livePhotoOptions: List<QualityOption> = emptyList(),
     val isNoWatermarkVerified: Boolean = true,
     val sourceEngine: String
-)
+) {
+    fun optionsFor(format: MediaFormat): List<QualityOption> = when (format) {
+        MediaFormat.MP4 -> videoOptions
+        MediaFormat.MP3 -> audioOptions
+        MediaFormat.IMAGE -> imageOptions
+        MediaFormat.LIVE_PHOTO -> livePhotoOptions
+    }
+}
 
 fun formatBytes(bytes: Long?): String {
     if (bytes == null || bytes <= 0L) return "Ukuran otomatis"

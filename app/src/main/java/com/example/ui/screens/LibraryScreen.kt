@@ -28,6 +28,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
@@ -72,8 +74,10 @@ import com.example.data.model.formatSpeed
 private enum class LibraryFilter(val label: String) {
     ALL("Semua"),
     ACTIVE("Aktif"),
-    VIDEO("Video MP4"),
-    AUDIO("Audio MP3")
+    VIDEO("Video"),
+    IMAGE("Gambar"),
+    LIVE_PHOTO("Foto Live"),
+    AUDIO("Audio")
 }
 
 @Composable
@@ -94,9 +98,12 @@ fun LibraryScreen(
             LibraryFilter.ACTIVE -> downloads.filter {
                 it.status == DownloadStatus.DOWNLOADING.name ||
                     it.status == DownloadStatus.QUEUED.name ||
-                    it.status == DownloadStatus.EXTRACTING_AUDIO.name
+                    it.status == DownloadStatus.EXTRACTING_AUDIO.name ||
+                    it.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
             }
             LibraryFilter.VIDEO -> downloads.filter { it.format == MediaFormat.MP4.name }
+            LibraryFilter.IMAGE -> downloads.filter { it.format == MediaFormat.IMAGE.name }
+            LibraryFilter.LIVE_PHOTO -> downloads.filter { it.format == MediaFormat.LIVE_PHOTO.name }
             LibraryFilter.AUDIO -> downloads.filter { it.format == MediaFormat.MP3.name }
         }
     }
@@ -170,22 +177,21 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(filtered, key = { it.id }) { item ->
+                        val mimeType = resolveMimeType(item)
                         DownloadHistoryCard(
                             item = item,
-                            onPlay = {
+                            onOpen = {
                                 val uriStr = item.contentUri ?: return@DownloadHistoryCard
-                                val mime = if (item.format == MediaFormat.MP3.name) "audio/*" else "video/*"
                                 val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(uriStr), mime)
+                                    setDataAndType(Uri.parse(uriStr), mimeType)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 runCatching { context.startActivity(viewIntent) }
                             },
                             onShare = {
                                 val uriStr = item.contentUri ?: return@DownloadHistoryCard
-                                val mime = if (item.format == MediaFormat.MP3.name) "audio/*" else "video/*"
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = mime
+                                    type = mimeType
                                     putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
@@ -203,19 +209,41 @@ fun LibraryScreen(
     }
 }
 
+private fun resolveMimeType(item: DownloadEntity): String {
+    return when {
+        item.format == MediaFormat.MP3.name -> "audio/*"
+        item.format == MediaFormat.IMAGE.name -> "image/*"
+        item.format == MediaFormat.LIVE_PHOTO.name &&
+            (item.fileExtension.equals("jpg", ignoreCase = true) ||
+                item.fileExtension.equals("gif", ignoreCase = true)) -> "image/*"
+        else -> "video/*"
+    }
+}
+
 @Composable
 private fun DownloadHistoryCard(
     item: DownloadEntity,
-    onPlay: () -> Unit,
+    onOpen: () -> Unit,
     onShare: () -> Unit,
     onCancel: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isActive = item.status == DownloadStatus.DOWNLOADING.name ||
         item.status == DownloadStatus.QUEUED.name ||
-        item.status == DownloadStatus.EXTRACTING_AUDIO.name
+        item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
+        item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
     val isCompleted = item.status == DownloadStatus.COMPLETED.name
     val isAudio = item.format == MediaFormat.MP3.name
+    val isImage = item.format == MediaFormat.IMAGE.name ||
+        (item.format == MediaFormat.LIVE_PHOTO.name &&
+            (item.fileExtension.equals("jpg", ignoreCase = true) ||
+                item.fileExtension.equals("gif", ignoreCase = true)))
+
+    val savedFolder = when {
+        isAudio -> "Music/ClipFetch"
+        isImage -> "Pictures/ClipFetch"
+        else -> "Movies/ClipFetch"
+    }
 
     Card(
         shape = MaterialTheme.shapes.large,
@@ -249,7 +277,12 @@ private fun DownloadHistoryCard(
                         )
                     } else {
                         Icon(
-                            imageVector = if (isAudio) Icons.Filled.MusicNote else Icons.Filled.VideoFile,
+                            imageVector = when (item.format) {
+                                MediaFormat.MP3.name -> Icons.Filled.MusicNote
+                                MediaFormat.IMAGE.name -> Icons.Filled.Image
+                                MediaFormat.LIVE_PHOTO.name -> Icons.Filled.MotionPhotosOn
+                                else -> Icons.Filled.VideoFile
+                            },
                             contentDescription = null,
                             tint = if (isAudio) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(28.dp)
@@ -307,10 +340,11 @@ private fun DownloadHistoryCard(
 
                     Text(
                         text = when (item.status) {
-                            DownloadStatus.COMPLETED.name -> "${formatBytes(item.totalBytes)} • Tersimpan di ${if (isAudio) "Music" else "Movies"}/ClipFetch"
+                            DownloadStatus.COMPLETED.name -> "${formatBytes(item.totalBytes)} • Tersimpan di $savedFolder"
                             DownloadStatus.FAILED.name -> item.errorMessage ?: "Gagal mengunduh"
                             DownloadStatus.CANCELLED.name -> "Dibatalkan"
                             DownloadStatus.EXTRACTING_AUDIO.name -> "Mengekstrak trek audio HQ…"
+                            DownloadStatus.BUILDING_LIVE_PHOTO.name -> "Merakit Foto Live Android…"
                             else -> "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)} • ${formatSpeed(item.speedBytesPerSec)}"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -336,7 +370,9 @@ private fun DownloadHistoryCard(
                 val progress = if (item.totalBytes > 0L) {
                     (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
                 } else 0f
-                if (item.status == DownloadStatus.EXTRACTING_AUDIO.name || item.totalBytes <= 0L) {
+                val isProcessing = item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
+                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
+                if (isProcessing || item.totalBytes <= 0L) {
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -360,19 +396,19 @@ private fun DownloadHistoryCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = onPlay,
+                        onClick = onOpen,
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.PlayArrow,
+                            imageVector = if (isImage) Icons.Filled.Image else Icons.Filled.PlayArrow,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Putar")
+                        Text(if (isImage) "Lihat" else "Putar")
                     }
                     OutlinedButton(
                         onClick = onShare,

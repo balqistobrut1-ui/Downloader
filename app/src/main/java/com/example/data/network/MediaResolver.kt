@@ -52,7 +52,8 @@ class MediaResolver(
                 lower.contains("reddit.com") || lower.contains("redd.it") -> SocialPlatform.REDDIT
                 lower.contains("facebook.com") || lower.contains("fb.watch") || lower.contains("fb.com") -> SocialPlatform.FACEBOOK
                 lower.contains("youtube.com") || lower.contains("youtu.be") -> SocialPlatform.YOUTUBE
-                lower.matches(Regex(".*\\.(mp4|mov|webm|mp3|m4a|aac)(\\?.*)?$")) -> SocialPlatform.DIRECT_MEDIA
+                lower.matches(Regex(".*\\.(mp4|mov|webm|mp3|m4a|aac|jpg|jpeg|png|webp|gif)(\\?.*)?$")) ->
+                    SocialPlatform.DIRECT_MEDIA
                 else -> SocialPlatform.UNKNOWN
             }
         }
@@ -62,12 +63,11 @@ class MediaResolver(
         withContext(Dispatchers.IO) {
             runCatching {
                 val extractedUrl = extractFirstUrl(rawInput)
-                    ?: throw IllegalArgumentException("Tautan tidak valid. Tempel URL video atau audio yang diawali https://")
+                    ?: throw IllegalArgumentException("Tautan tidak valid. Tempel URL video, gambar, atau audio yang diawali https://")
 
                 val expandedUrl = expandRedirectIfNeeded(extractedUrl)
                 val platform = detectPlatform(expandedUrl)
 
-                // If user configured a custom Cobalt server, try it first for general platforms
                 if (customCobaltUrl.isNotBlank() &&
                     platform in setOf(
                         SocialPlatform.YOUTUBE,
@@ -138,12 +138,12 @@ class MediaResolver(
         val root = JSONObject(bodyString)
         val code = root.optInt("code", -1)
         if (code != 0 || !root.has("data") || root.isNull("data")) {
-            val msg = root.optString("msg", "").ifBlank { "Video TikTok tidak ditemukan atau bersifat privat." }
+            val msg = root.optString("msg", "").ifBlank { "Konten TikTok tidak ditemukan atau bersifat privat." }
             throw IllegalStateException(msg)
         }
 
         val data = root.getJSONObject("data")
-        val title = data.optString("title", "").ifBlank { "Video TikTok" }
+        val title = data.optString("title", "").ifBlank { "Postingan TikTok" }
         val duration = data.optInt("duration", 0).takeIf { it > 0 }
         val cover = normalizeTikWmUrl(data.optString("origin_cover", "").ifBlank { data.optString("cover", "") })
         val authorObj = data.optJSONObject("author")
@@ -160,6 +160,18 @@ class MediaResolver(
         )
         val hdSize = data.optLong("hd_size", 0L).takeIf { it > 0 }
         val sdSize = data.optLong("size", 0L).takeIf { it > 0 }
+
+        // Parse slideshow / photo mode images
+        val rawImages = data.optJSONArray("images")
+        val slideImageUrls = mutableListOf<String>()
+        if (rawImages != null) {
+            for (i in 0 until rawImages.length()) {
+                val imgUrl = normalizeTikWmUrl(rawImages.optString(i, ""))
+                if (imgUrl.startsWith("http")) {
+                    slideImageUrls.add(imgUrl)
+                }
+            }
+        }
 
         val videoOptions = mutableListOf<QualityOption>()
         if (hdPlay.isNotBlank()) {
@@ -190,7 +202,7 @@ class MediaResolver(
                 isRecommended = hdPlay.isBlank()
             )
         }
-        if (videoOptions.isEmpty() && wmPlay.isNotBlank()) {
+        if (videoOptions.isEmpty() && wmPlay.isNotBlank() && slideImageUrls.isEmpty()) {
             videoOptions += QualityOption(
                 id = "tt_wm_fallback",
                 format = MediaFormat.MP4,
@@ -238,8 +250,71 @@ class MediaResolver(
             )
         }
 
-        if (videoOptions.isEmpty() && audioOptions.isEmpty()) {
-            throw IllegalStateException("Postingan ini kemungkinan berupa slide foto tanpa aliran video.")
+        val imageOptions = mutableListOf<QualityOption>()
+        if (slideImageUrls.isNotEmpty()) {
+            slideImageUrls.forEachIndexed { idx, imgUrl ->
+                imageOptions += QualityOption(
+                    id = "tt_slide_$idx",
+                    format = MediaFormat.IMAGE,
+                    label = "Foto Slide ${idx + 1}",
+                    subLabel = "JPG • Resolusi Asli Tanpa Watermark",
+                    resolutionOrBitrate = "Foto${idx + 1}",
+                    downloadUrl = imgUrl,
+                    fileExtension = guessImageExtension(imgUrl),
+                    isNoWatermark = true,
+                    previewUrl = imgUrl,
+                    isRecommended = idx == 0
+                )
+            }
+        } else if (cover.isNotBlank()) {
+            imageOptions += QualityOption(
+                id = "tt_cover_hd",
+                format = MediaFormat.IMAGE,
+                label = "Sampul / Foto HD",
+                subLabel = "JPG • Gambar Resolusi Asli",
+                resolutionOrBitrate = "CoverHD",
+                downloadUrl = cover,
+                fileExtension = guessImageExtension(cover),
+                isNoWatermark = true,
+                previewUrl = cover,
+                isRecommended = true
+            )
+        }
+
+        val livePhotoOptions = mutableListOf<QualityOption>()
+        val motionUrl = hdPlay.ifBlank { sdPlay }
+        val stillForLive = slideImageUrls.firstOrNull() ?: cover
+        if (motionUrl.isNotBlank() && stillForLive.isNotBlank()) {
+            livePhotoOptions += QualityOption(
+                id = "tt_live_motion_jpg",
+                format = MediaFormat.LIVE_PHOTO,
+                label = "Foto Live Android (Motion JPG)",
+                subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                resolutionOrBitrate = "LiveJPG",
+                downloadUrl = motionUrl,
+                fileExtension = "jpg",
+                isNoWatermark = true,
+                stillImageUrlForLivePhoto = stillForLive,
+                previewUrl = stillForLive,
+                isRecommended = true
+            )
+            livePhotoOptions += QualityOption(
+                id = "tt_live_clip_mp4",
+                format = MediaFormat.LIVE_PHOTO,
+                label = "Klip Foto Live (MP4 Gerak)",
+                subLabel = "MP4 • Klip Gerak Tanpa Watermark",
+                resolutionOrBitrate = "LiveMP4",
+                downloadUrl = motionUrl,
+                fileExtension = "mp4",
+                estimatedSizeBytes = hdSize ?: sdSize,
+                isNoWatermark = true,
+                previewUrl = stillForLive,
+                isRecommended = false
+            )
+        }
+
+        if (videoOptions.isEmpty() && audioOptions.isEmpty() && imageOptions.isEmpty()) {
+            throw IllegalStateException("Tidak ada video, foto, atau audio yang bisa diambil dari tautan ini.")
         }
 
         return ResolvedMedia(
@@ -248,11 +323,13 @@ class MediaResolver(
             title = title,
             authorName = authorName,
             authorHandle = authorHandle,
-            thumbnailUrl = cover.takeIf { it.isNotBlank() },
+            thumbnailUrl = (cover.takeIf { it.isNotBlank() } ?: slideImageUrls.firstOrNull()),
             durationSeconds = duration,
             videoOptions = videoOptions,
             audioOptions = audioOptions,
-            isNoWatermarkVerified = videoOptions.any { it.isNoWatermark },
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
+            isNoWatermarkVerified = true,
             sourceEngine = "TikWM Direct HD"
         )
     }
@@ -268,11 +345,10 @@ class MediaResolver(
         val shortcode = shortcodeRegex.find(url)?.groupValues?.getOrNull(1)
             ?: throw IllegalArgumentException("Format tautan Instagram tidak dikenali. Gunakan tautan Reel atau Post.")
 
-        val embedUrl = "https://www.instagram.com/reel/$shortcode/embed/captioned/"
+        val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
         val html = fetchText(embedUrl, DESKTOP_USER_AGENT)
 
         val videoUrls = mutableListOf<Pair<String, String>>()
-        // Extract video_url from embedded JSON
         val jsonVideoPattern = Regex("\"video_url\"\\s*:\\s*\"([^\"]+)\"")
         jsonVideoPattern.findAll(html).forEachIndexed { idx, match ->
             val decoded = unescapeJsonUrl(match.groupValues[1])
@@ -282,30 +358,49 @@ class MediaResolver(
             }
         }
 
-        // Fallback og:video meta tag from main page
-        if (videoUrls.isEmpty()) {
-            val pageHtml = fetchText("https://www.instagram.com/reel/$shortcode/", MOBILE_USER_AGENT)
-            extractMetaContent(pageHtml, "og:video")?.let { ogVideo ->
+        // Collect all photo/carousel URLs from embed JSON and HTML
+        val imageUrls = mutableListOf<String>()
+        Regex("\"display_url\"\\s*:\\s*\"([^\"]+)\"").findAll(html).forEach { match ->
+            val decoded = unescapeJsonUrl(match.groupValues[1])
+            if (decoded.startsWith("http")) imageUrls.add(decoded)
+        }
+        Regex("class=\"EmbeddedMediaImage\"[^>]*src=\"([^\"]+)\"").findAll(html).forEach { match ->
+            val decoded = unescapeHtml(match.groupValues[1])
+            if (decoded.startsWith("http")) imageUrls.add(decoded)
+        }
+
+        var fallbackHtml = ""
+        if (videoUrls.isEmpty() && imageUrls.isEmpty()) {
+            fallbackHtml = fetchText("https://www.instagram.com/p/$shortcode/", MOBILE_USER_AGENT)
+            extractMetaContent(fallbackHtml, "og:video")?.let { ogVideo ->
                 videoUrls.add("720p HD" to unescapeHtml(ogVideo))
             }
-            jsonVideoPattern.findAll(pageHtml).forEach { match ->
+            jsonVideoPattern.findAll(fallbackHtml).forEach { match ->
                 val decoded = unescapeJsonUrl(match.groupValues[1])
                 if (decoded.startsWith("http")) {
                     videoUrls.add("1080p Full HD" to decoded)
                 }
             }
+            extractMetaContent(fallbackHtml, "og:image")?.let { ogImg ->
+                imageUrls.add(unescapeHtml(ogImg))
+            }
+        } else {
+            extractMetaContent(html, "og:image")?.let { ogImg ->
+                imageUrls.add(unescapeHtml(ogImg))
+            }
         }
 
         val uniqueVideos = videoUrls.distinctBy { it.second }
-        if (uniqueVideos.isEmpty()) {
+        val uniqueImages = imageUrls.distinct()
+
+        if (uniqueVideos.isEmpty() && uniqueImages.isEmpty()) {
             throw IllegalStateException(
                 "Konten Instagram ini privat atau dibatasi login. Coba akun publik atau atur server Cobalt di Setelan."
             )
         }
 
-        val thumb = extractMetaContent(html, "og:image")?.let(::unescapeHtml)
+        val thumb = uniqueImages.firstOrNull()
             ?: Regex("\"thumbnail_src\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)?.let(::unescapeJsonUrl)
-            ?: Regex("class=\"EmbeddedMediaImage\"[^>]*src=\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)?.let(::unescapeHtml)
 
         val author = Regex("\"username\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
             ?: Regex("class=\"UsernameText\"[^>]*>([^<]+)<").find(html)?.groupValues?.getOrNull(1)
@@ -314,7 +409,7 @@ class MediaResolver(
         val caption = Regex("class=\"Caption\"[^>]*>.*?<br\\s*/?>([^<]+)", setOf(RegexOption.DOT_MATCHES_ALL))
             .find(html)?.groupValues?.getOrNull(1)?.trim()
             ?.takeIf { it.isNotBlank() }
-            ?: "Instagram Reel ($shortcode)"
+            ?: "Postingan Instagram ($shortcode)"
 
         val videoOptions = uniqueVideos.mapIndexed { index, (resLabel, vUrl) ->
             QualityOption(
@@ -330,20 +425,66 @@ class MediaResolver(
             )
         }
 
-        val audioOptions = listOf(
-            QualityOption(
-                id = "ig_audio_192",
-                format = MediaFormat.MP3,
-                label = "192 kbps Audio HQ",
-                subLabel = "M4A • Ekstrak Audio Reel",
-                resolutionOrBitrate = "192k",
-                downloadUrl = uniqueVideos.first().second,
-                fileExtension = "m4a",
-                isNoWatermark = true,
-                requiresAudioExtraction = true,
-                isRecommended = true
+        val audioOptions = if (uniqueVideos.isNotEmpty()) {
+            listOf(
+                QualityOption(
+                    id = "ig_audio_192",
+                    format = MediaFormat.MP3,
+                    label = "192 kbps Audio HQ",
+                    subLabel = "M4A • Ekstrak Audio Reel",
+                    resolutionOrBitrate = "192k",
+                    downloadUrl = uniqueVideos.first().second,
+                    fileExtension = "m4a",
+                    isNoWatermark = true,
+                    requiresAudioExtraction = true,
+                    isRecommended = true
+                )
             )
-        )
+        } else emptyList()
+
+        val imageOptions = uniqueImages.mapIndexed { idx, imgUrl ->
+            QualityOption(
+                id = "ig_img_$idx",
+                format = MediaFormat.IMAGE,
+                label = if (uniqueImages.size > 1) "Foto Slide ${idx + 1}" else "Foto HD Asli",
+                subLabel = "JPG • Tanpa Watermark",
+                resolutionOrBitrate = "IG${idx + 1}",
+                downloadUrl = imgUrl,
+                fileExtension = guessImageExtension(imgUrl),
+                isNoWatermark = true,
+                previewUrl = imgUrl,
+                isRecommended = idx == 0
+            )
+        }
+
+        val livePhotoOptions = if (uniqueVideos.isNotEmpty() && thumb != null) {
+            listOf(
+                QualityOption(
+                    id = "ig_live_motion_jpg",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = "Foto Live Android (Motion JPG)",
+                    subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                    resolutionOrBitrate = "LiveJPG",
+                    downloadUrl = uniqueVideos.first().second,
+                    fileExtension = "jpg",
+                    isNoWatermark = true,
+                    stillImageUrlForLivePhoto = thumb,
+                    previewUrl = thumb,
+                    isRecommended = true
+                ),
+                QualityOption(
+                    id = "ig_live_clip_mp4",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = "Klip Foto Live (MP4)",
+                    subLabel = "MP4 • Klip Gerak Tanpa Watermark",
+                    resolutionOrBitrate = "LiveMP4",
+                    downloadUrl = uniqueVideos.first().second,
+                    fileExtension = "mp4",
+                    isNoWatermark = true,
+                    previewUrl = thumb
+                )
+            )
+        } else emptyList()
 
         return ResolvedMedia(
             originalUrl = url,
@@ -355,6 +496,8 @@ class MediaResolver(
             durationSeconds = null,
             videoOptions = videoOptions,
             audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
             isNoWatermarkVerified = true,
             sourceEngine = "Instagram Direct Parser"
         )
@@ -370,98 +513,162 @@ class MediaResolver(
         val tweet = root.optJSONObject("tweet")
             ?: throw IllegalStateException("Postingan X tidak ditemukan.")
 
-        val title = tweet.optString("text", "").ifBlank { "Video X ($statusId)" }
+        val title = tweet.optString("text", "").ifBlank { "Postingan X ($statusId)" }
         val authorObj = tweet.optJSONObject("author")
         val authorName = authorObj?.optString("name", "")?.ifBlank { null } ?: "Pengguna X"
         val authorHandle = authorObj?.optString("screen_name", "")?.takeIf { it.isNotBlank() }?.let { "@$it" }
 
         val mediaObj = tweet.optJSONObject("media")
-        val videos = mediaObj?.optJSONArray("videos")
-            ?: throw IllegalStateException("Postingan X ini tidak memiliki video.")
+            ?: throw IllegalStateException("Postingan X ini tidak memiliki media.")
 
-        if (videos.length() == 0) {
-            throw IllegalStateException("Postingan X ini tidak memiliki video.")
-        }
+        val photosArray = mediaObj.optJSONArray("photos")
+        val videosArray = mediaObj.optJSONArray("videos")
 
-        val firstVideo = videos.getJSONObject(0)
-        val thumb = firstVideo.optString("thumbnail_url", "").takeIf { it.isNotBlank() }
-        val duration = firstVideo.optDouble("duration", 0.0).toInt().takeIf { it > 0 }
-
-        val variants = firstVideo.optJSONArray("variants") ?: JSONArray()
-        val parsedVariants = mutableListOf<Triple<Int, String, String>>()
-        for (i in 0 until variants.length()) {
-            val item = variants.getJSONObject(i)
-            val contentType = item.optString("content_type", "")
-            val variantUrl = item.optString("url", "")
-            if (contentType.contains("mp4") && variantUrl.isNotBlank()) {
-                val bitrate = item.optInt("bitrate", 0)
-                val dimMatch = Regex("/(\\d+)x(\\d+)/").find(variantUrl)
-                val height = dimMatch?.let {
-                    minOf(it.groupValues[1].toIntOrNull() ?: 720, it.groupValues[2].toIntOrNull() ?: 720)
+        val imageOptions = mutableListOf<QualityOption>()
+        if (photosArray != null) {
+            for (i in 0 until photosArray.length()) {
+                val pObj = photosArray.getJSONObject(i)
+                val rawPhotoUrl = pObj.optString("url", "")
+                if (rawPhotoUrl.isNotBlank()) {
+                    val origUrl = if (rawPhotoUrl.contains("pbs.twimg.com") && !rawPhotoUrl.contains("name=")) {
+                        if (rawPhotoUrl.contains("?")) "$rawPhotoUrl&name=orig" else "$rawPhotoUrl?name=orig"
+                    } else rawPhotoUrl
+                    imageOptions += QualityOption(
+                        id = "x_img_$i",
+                        format = MediaFormat.IMAGE,
+                        label = if (photosArray.length() > 1) "Foto ${i + 1} (Asli/4K)" else "Foto Resolusi Asli",
+                        subLabel = "JPG • Kualitas Penuh Tanpa Kompresi",
+                        resolutionOrBitrate = "Orig${i + 1}",
+                        downloadUrl = origUrl,
+                        fileExtension = guessImageExtension(origUrl),
+                        isNoWatermark = true,
+                        previewUrl = rawPhotoUrl,
+                        isRecommended = i == 0
+                    )
                 }
-                val label = when {
-                    height != null && height >= 1080 -> "1080p Full HD"
-                    height != null && height >= 720 -> "720p HD"
-                    height != null && height >= 480 -> "480p SD"
-                    height != null -> "${height}p Hemat"
-                    bitrate >= 1_500_000 -> "1080p Full HD"
-                    bitrate >= 700_000 -> "720p HD"
-                    else -> "480p Hemat"
-                }
-                parsedVariants.add(Triple(bitrate, label, variantUrl))
             }
         }
 
-        val distinctVariants = parsedVariants
-            .sortedByDescending { it.first }
-            .distinctBy { it.second }
+        val videoOptions = mutableListOf<QualityOption>()
+        val livePhotoOptions = mutableListOf<QualityOption>()
+        var videoThumb: String? = null
+        var videoDuration: Int? = null
 
-        val videoOptions = if (distinctVariants.isNotEmpty()) {
-            distinctVariants.mapIndexed { idx, (_, label, vUrl) ->
-                QualityOption(
-                    id = "x_vid_$idx",
-                    format = MediaFormat.MP4,
-                    label = label,
-                    subLabel = "MP4 • Tanpa Watermark",
-                    resolutionOrBitrate = label.substringBefore(" "),
-                    downloadUrl = vUrl,
+        if (videosArray != null && videosArray.length() > 0) {
+            val firstVideo = videosArray.getJSONObject(0)
+            videoThumb = firstVideo.optString("thumbnail_url", "").takeIf { it.isNotBlank() }
+            videoDuration = firstVideo.optDouble("duration", 0.0).toInt().takeIf { it > 0 }
+            val mediaType = firstVideo.optString("type", "video").lowercase()
+
+            val variants = firstVideo.optJSONArray("variants") ?: JSONArray()
+            val parsedVariants = mutableListOf<Triple<Int, String, String>>()
+            for (i in 0 until variants.length()) {
+                val item = variants.getJSONObject(i)
+                val contentType = item.optString("content_type", "")
+                val variantUrl = item.optString("url", "")
+                if (contentType.contains("mp4") && variantUrl.isNotBlank()) {
+                    val bitrate = item.optInt("bitrate", 0)
+                    val dimMatch = Regex("/(\\d+)x(\\d+)/").find(variantUrl)
+                    val height = dimMatch?.let {
+                        minOf(it.groupValues[1].toIntOrNull() ?: 720, it.groupValues[2].toIntOrNull() ?: 720)
+                    }
+                    val label = when {
+                        height != null && height >= 1080 -> "1080p Full HD"
+                        height != null && height >= 720 -> "720p HD"
+                        height != null && height >= 480 -> "480p SD"
+                        height != null -> "${height}p Hemat"
+                        bitrate >= 1_500_000 -> "1080p Full HD"
+                        bitrate >= 700_000 -> "720p HD"
+                        else -> "480p Hemat"
+                    }
+                    parsedVariants.add(Triple(bitrate, label, variantUrl))
+                }
+            }
+
+            val distinctVariants = parsedVariants.sortedByDescending { it.first }.distinctBy { it.second }
+            if (distinctVariants.isNotEmpty()) {
+                distinctVariants.forEachIndexed { idx, (_, label, vUrl) ->
+                    videoOptions += QualityOption(
+                        id = "x_vid_$idx",
+                        format = MediaFormat.MP4,
+                        label = label,
+                        subLabel = "MP4 • Tanpa Watermark",
+                        resolutionOrBitrate = label.substringBefore(" "),
+                        downloadUrl = vUrl,
+                        fileExtension = "mp4",
+                        isNoWatermark = true,
+                        isRecommended = idx == 0
+                    )
+                }
+            } else {
+                val fallbackUrl = firstVideo.optString("url", "")
+                if (fallbackUrl.isNotBlank()) {
+                    videoOptions += QualityOption(
+                        id = "x_vid_main",
+                        format = MediaFormat.MP4,
+                        label = "720p HD",
+                        subLabel = "MP4 • Tanpa Watermark",
+                        resolutionOrBitrate = "720p",
+                        downloadUrl = fallbackUrl,
+                        fileExtension = "mp4",
+                        isNoWatermark = true,
+                        isRecommended = true
+                    )
+                }
+            }
+
+            val bestVideoUrl = videoOptions.firstOrNull()?.downloadUrl
+            if (bestVideoUrl != null) {
+                if (videoThumb != null) {
+                    livePhotoOptions += QualityOption(
+                        id = "x_live_motion",
+                        format = MediaFormat.LIVE_PHOTO,
+                        label = "Foto Live Android (Motion JPG)",
+                        subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                        resolutionOrBitrate = "LiveJPG",
+                        downloadUrl = bestVideoUrl,
+                        fileExtension = "jpg",
+                        isNoWatermark = true,
+                        stillImageUrlForLivePhoto = videoThumb,
+                        previewUrl = videoThumb,
+                        isRecommended = true
+                    )
+                }
+                livePhotoOptions += QualityOption(
+                    id = "x_live_gif_mp4",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = if (mediaType == "gif") "Animasi GIF / Klip Live (MP4)" else "Klip Foto Live (MP4)",
+                    subLabel = "MP4 • Klip Gerak Tanpa Watermark",
+                    resolutionOrBitrate = "LiveMP4",
+                    downloadUrl = bestVideoUrl,
                     fileExtension = "mp4",
                     isNoWatermark = true,
-                    isRecommended = idx == 0
+                    previewUrl = videoThumb,
+                    isRecommended = videoThumb == null
                 )
             }
-        } else {
-            val fallbackUrl = firstVideo.optString("url", "")
-            if (fallbackUrl.isBlank()) throw IllegalStateException("Stream video X tidak tersedia.")
+        }
+
+        val audioOptions = if (videoOptions.isNotEmpty()) {
             listOf(
                 QualityOption(
-                    id = "x_vid_main",
-                    format = MediaFormat.MP4,
-                    label = "720p HD",
-                    subLabel = "MP4 • Tanpa Watermark",
-                    resolutionOrBitrate = "720p",
-                    downloadUrl = fallbackUrl,
-                    fileExtension = "mp4",
+                    id = "x_audio_192",
+                    format = MediaFormat.MP3,
+                    label = "192 kbps Audio HQ",
+                    subLabel = "M4A • Ekstrak Audio Video",
+                    resolutionOrBitrate = "192k",
+                    downloadUrl = videoOptions.first().downloadUrl,
+                    fileExtension = "m4a",
                     isNoWatermark = true,
+                    requiresAudioExtraction = true,
                     isRecommended = true
                 )
             )
-        }
+        } else emptyList()
 
-        val audioOptions = listOf(
-            QualityOption(
-                id = "x_audio_192",
-                format = MediaFormat.MP3,
-                label = "192 kbps Audio HQ",
-                subLabel = "M4A • Ekstrak Audio Video",
-                resolutionOrBitrate = "192k",
-                downloadUrl = videoOptions.first().downloadUrl,
-                fileExtension = "m4a",
-                isNoWatermark = true,
-                requiresAudioExtraction = true,
-                isRecommended = true
-            )
-        )
+        if (videoOptions.isEmpty() && imageOptions.isEmpty() && livePhotoOptions.isEmpty()) {
+            throw IllegalStateException("Postingan X ini tidak memiliki video atau gambar.")
+        }
 
         return ResolvedMedia(
             originalUrl = url,
@@ -469,10 +676,12 @@ class MediaResolver(
             title = title.take(120),
             authorName = authorName,
             authorHandle = authorHandle,
-            thumbnailUrl = thumb,
-            durationSeconds = duration,
+            thumbnailUrl = videoThumb ?: imageOptions.firstOrNull()?.previewUrl,
+            durationSeconds = videoDuration,
             videoOptions = videoOptions,
             audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
             isNoWatermarkVerified = true,
             sourceEngine = "FxTwitter API"
         )
@@ -488,47 +697,143 @@ class MediaResolver(
             .getJSONObject(0)
             .getJSONObject("data")
 
-        val title = postData.optString("title", "Video Reddit")
+        val title = postData.optString("title", "Postingan Reddit")
         val author = postData.optString("author", "redditor")
         val thumb = postData.optString("thumbnail", "").takeIf { it.startsWith("http") }
 
+        val videoOptions = mutableListOf<QualityOption>()
+        val audioOptions = mutableListOf<QualityOption>()
+        val imageOptions = mutableListOf<QualityOption>()
+        val livePhotoOptions = mutableListOf<QualityOption>()
+
         val redditVideo = postData.optJSONObject("secure_media")?.optJSONObject("reddit_video")
             ?: postData.optJSONObject("media")?.optJSONObject("reddit_video")
-            ?: throw IllegalStateException("Postingan Reddit ini tidak memiliki video.")
 
-        val fallbackUrl = redditVideo.optString("fallback_url", "").substringBefore("?")
-        if (fallbackUrl.isBlank()) throw IllegalStateException("Stream Reddit tidak tersedia.")
-        val duration = redditVideo.optInt("duration", 0).takeIf { it > 0 }
-        val baseDir = fallbackUrl.substringBeforeLast("/")
+        var duration: Int? = null
+        if (redditVideo != null) {
+            val fallbackUrl = redditVideo.optString("fallback_url", "").substringBefore("?")
+            if (fallbackUrl.isNotBlank()) {
+                duration = redditVideo.optInt("duration", 0).takeIf { it > 0 }
+                val isGif = redditVideo.optBoolean("is_gif", false)
+                val baseDir = fallbackUrl.substringBeforeLast("/")
 
-        val videoOptions = listOf(
-            QualityOption(
-                id = "rd_720",
-                format = MediaFormat.MP4,
-                label = "720p HD",
-                subLabel = "MP4 • Tanpa Watermark",
-                resolutionOrBitrate = "720p",
-                downloadUrl = fallbackUrl,
-                fileExtension = "mp4",
+                videoOptions += QualityOption(
+                    id = "rd_720",
+                    format = MediaFormat.MP4,
+                    label = "720p HD",
+                    subLabel = "MP4 • Tanpa Watermark",
+                    resolutionOrBitrate = "720p",
+                    downloadUrl = fallbackUrl,
+                    fileExtension = "mp4",
+                    isNoWatermark = true,
+                    isRecommended = true
+                )
+                if (!isGif) {
+                    audioOptions += QualityOption(
+                        id = "rd_audio",
+                        format = MediaFormat.MP3,
+                        label = "128 kbps Audio",
+                        subLabel = "M4A • Trek Audio Reddit",
+                        resolutionOrBitrate = "128k",
+                        downloadUrl = "$baseDir/DASH_AUDIO_128.mp4",
+                        fileExtension = "m4a",
+                        isNoWatermark = true,
+                        isRecommended = true
+                    )
+                }
+                if (thumb != null) {
+                    livePhotoOptions += QualityOption(
+                        id = "rd_live_motion",
+                        format = MediaFormat.LIVE_PHOTO,
+                        label = "Foto Live Android (Motion JPG)",
+                        subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                        resolutionOrBitrate = "LiveJPG",
+                        downloadUrl = fallbackUrl,
+                        fileExtension = "jpg",
+                        isNoWatermark = true,
+                        stillImageUrlForLivePhoto = thumb,
+                        previewUrl = thumb,
+                        isRecommended = true
+                    )
+                }
+                livePhotoOptions += QualityOption(
+                    id = "rd_live_mp4",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = if (isGif) "GIF / Klip Live (MP4)" else "Klip Foto Live (MP4)",
+                    subLabel = "MP4 • Klip Gerak Tanpa Watermark",
+                    resolutionOrBitrate = "LiveMP4",
+                    downloadUrl = fallbackUrl,
+                    fileExtension = "mp4",
+                    isNoWatermark = true,
+                    previewUrl = thumb,
+                    isRecommended = thumb == null
+                )
+            }
+        }
+
+        // Gallery images
+        val mediaMetadata = postData.optJSONObject("media_metadata")
+        if (mediaMetadata != null) {
+            val keys = mediaMetadata.keys()
+            var idx = 0
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val item = mediaMetadata.optJSONObject(key)
+                val imgUrl = item?.optJSONObject("s")?.optString("u", "")?.let(::unescapeHtml)
+                if (!imgUrl.isNullOrBlank() && imgUrl.startsWith("http")) {
+                    imageOptions += QualityOption(
+                        id = "rd_gal_$idx",
+                        format = MediaFormat.IMAGE,
+                        label = "Foto Galeri ${idx + 1}",
+                        subLabel = "JPG/PNG • Resolusi Penuh",
+                        resolutionOrBitrate = "Gal${idx + 1}",
+                        downloadUrl = imgUrl,
+                        fileExtension = guessImageExtension(imgUrl),
+                        isNoWatermark = true,
+                        previewUrl = imgUrl,
+                        isRecommended = idx == 0
+                    )
+                    idx++
+                }
+            }
+        }
+
+        // Single image post
+        val destUrl = postData.optString("url_overridden_by_dest", "")
+        if (imageOptions.isEmpty() && destUrl.lowercase().matches(Regex(".*\\.(jpg|jpeg|png|webp|gif)(\\?.*)?$"))) {
+            val cleanImg = unescapeHtml(destUrl)
+            val ext = guessImageExtension(cleanImg)
+            if (ext == "gif") {
+                livePhotoOptions += QualityOption(
+                    id = "rd_single_gif",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = "GIF Animasi Asli",
+                    subLabel = "GIF • Animasi Bergerak",
+                    resolutionOrBitrate = "GIF",
+                    downloadUrl = cleanImg,
+                    fileExtension = "gif",
+                    isNoWatermark = true,
+                    previewUrl = cleanImg,
+                    isRecommended = true
+                )
+            }
+            imageOptions += QualityOption(
+                id = "rd_single_img",
+                format = MediaFormat.IMAGE,
+                label = "Gambar Resolusi Asli",
+                subLabel = "${ext.uppercase()} • Kualitas Penuh",
+                resolutionOrBitrate = "Asli",
+                downloadUrl = cleanImg,
+                fileExtension = ext,
                 isNoWatermark = true,
+                previewUrl = cleanImg,
                 isRecommended = true
             )
-        )
+        }
 
-        val audioOptions = listOf(
-            QualityOption(
-                id = "rd_audio",
-                format = MediaFormat.MP3,
-                label = "128 kbps Audio",
-                subLabel = "M4A • Trek Audio Reddit",
-                resolutionOrBitrate = "128k",
-                downloadUrl = "$baseDir/DASH_AUDIO_128.mp4",
-                fileExtension = "m4a",
-                isNoWatermark = true,
-                requiresAudioExtraction = false,
-                isRecommended = true
-            )
-        )
+        if (videoOptions.isEmpty() && imageOptions.isEmpty() && livePhotoOptions.isEmpty()) {
+            throw IllegalStateException("Postingan Reddit ini tidak memiliki video atau gambar.")
+        }
 
         return ResolvedMedia(
             originalUrl = url,
@@ -536,10 +841,12 @@ class MediaResolver(
             title = title.take(120),
             authorName = "u/$author",
             authorHandle = "r/${postData.optString("subreddit", "reddit")}",
-            thumbnailUrl = thumb,
+            thumbnailUrl = thumb ?: imageOptions.firstOrNull()?.previewUrl,
             durationSeconds = duration,
             videoOptions = videoOptions,
             audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
             isNoWatermarkVerified = true,
             sourceEngine = "Reddit JSON"
         )
@@ -565,6 +872,45 @@ class MediaResolver(
             )
         }
 
+        val imageOptions = mutableListOf<QualityOption>()
+        val videoOptions = mutableListOf<QualityOption>()
+        val picker = videoResp.optJSONArray("picker")
+        if (status == "picker" && picker != null) {
+            for (i in 0 until picker.length()) {
+                val p = picker.getJSONObject(i)
+                val pUrl = p.optString("url", "")
+                val pType = p.optString("type", "photo")
+                if (pUrl.isNotBlank()) {
+                    if (pType == "photo") {
+                        imageOptions += QualityOption(
+                            id = "cobalt_img_$i",
+                            format = MediaFormat.IMAGE,
+                            label = "Foto ${i + 1} (HD)",
+                            subLabel = "JPG • Tanpa Watermark",
+                            resolutionOrBitrate = "Foto${i + 1}",
+                            downloadUrl = pUrl,
+                            fileExtension = guessImageExtension(pUrl),
+                            isNoWatermark = true,
+                            previewUrl = pUrl,
+                            isRecommended = i == 0
+                        )
+                    } else {
+                        videoOptions += QualityOption(
+                            id = "cobalt_vid_$i",
+                            format = MediaFormat.MP4,
+                            label = "Video ${i + 1} (1080p)",
+                            subLabel = "MP4 • Tanpa Watermark",
+                            resolutionOrBitrate = "1080p",
+                            downloadUrl = pUrl,
+                            fileExtension = "mp4",
+                            isNoWatermark = true,
+                            isRecommended = i == 0
+                        )
+                    }
+                }
+            }
+        }
+
         val videoUrl = videoResp.optString("url", "")
         val filename = videoResp.optString("filename", "${platform.displayName}_ClipFetch.mp4")
 
@@ -578,21 +924,19 @@ class MediaResolver(
             postJson(endpoint, payloadAudio).optString("url", "")
         }.getOrDefault("")
 
-        val videoOptions = if (videoUrl.isNotBlank()) {
-            listOf(
-                QualityOption(
-                    id = "cobalt_1080",
-                    format = MediaFormat.MP4,
-                    label = "1080p Full HD",
-                    subLabel = "MP4 • Tanpa Watermark",
-                    resolutionOrBitrate = "1080p",
-                    downloadUrl = videoUrl,
-                    fileExtension = "mp4",
-                    isNoWatermark = true,
-                    isRecommended = true
-                )
+        if (videoUrl.isNotBlank() && videoOptions.isEmpty()) {
+            videoOptions += QualityOption(
+                id = "cobalt_1080",
+                format = MediaFormat.MP4,
+                label = "1080p Full HD",
+                subLabel = "MP4 • Tanpa Watermark",
+                resolutionOrBitrate = "1080p",
+                downloadUrl = videoUrl,
+                fileExtension = "mp4",
+                isNoWatermark = true,
+                isRecommended = true
             )
-        } else emptyList()
+        }
 
         val audioOptions = buildList {
             if (audioUrl.isNotBlank()) {
@@ -627,7 +971,7 @@ class MediaResolver(
             }
         }
 
-        if (videoOptions.isEmpty() && audioOptions.isEmpty()) {
+        if (videoOptions.isEmpty() && audioOptions.isEmpty() && imageOptions.isEmpty()) {
             throw IllegalStateException("Server Cobalt tidak mengembalikan tautan unduhan.")
         }
 
@@ -636,11 +980,10 @@ class MediaResolver(
             platform = platform,
             title = filename.substringBeforeLast(".").replace("_", " "),
             authorName = platform.displayName,
-            authorHandle = null,
-            thumbnailUrl = null,
-            durationSeconds = null,
+            thumbnailUrl = imageOptions.firstOrNull()?.previewUrl,
             videoOptions = videoOptions,
             audioOptions = audioOptions,
+            imageOptions = imageOptions,
             isNoWatermarkVerified = true,
             sourceEngine = "Cobalt Server"
         )
@@ -658,46 +1001,125 @@ class MediaResolver(
             type to len
         }
 
-        val isAudio = contentType.startsWith("audio/") || url.lowercase().matches(Regex(".*\\.(mp3|m4a|aac)(\\?.*)?$"))
-        val ext = when {
-            url.lowercase().contains(".mp3") || contentType.contains("mpeg") -> "mp3"
-            url.lowercase().contains(".m4a") -> "m4a"
-            else -> "mp4"
-        }
-        val fileName = url.substringAfterLast("/").substringBefore("?").ifBlank { "Media_Langsung" }
+        val lowerUrl = url.lowercase()
+        val isGif = contentType.contains("image/gif") || lowerUrl.matches(Regex(".*\\.gif(\\?.*)?$"))
+        val isImage = contentType.startsWith("image/") ||
+            lowerUrl.matches(Regex(".*\\.(jpg|jpeg|png|webp|gif)(\\?.*)?$"))
+        val isAudio = contentType.startsWith("audio/") ||
+            lowerUrl.matches(Regex(".*\\.(mp3|m4a|aac)(\\?.*)?$"))
+        val fileName = URLDecoder.decode(
+            url.substringAfterLast("/").substringBefore("?").ifBlank { "Media_Langsung" },
+            "UTF-8"
+        )
 
-        return if (isAudio) {
-            ResolvedMedia(
+        return when {
+            isGif -> ResolvedMedia(
                 originalUrl = url,
                 platform = SocialPlatform.DIRECT_MEDIA,
-                title = URLDecoder.decode(fileName, "UTF-8"),
+                title = fileName,
                 authorName = "Sumber Langsung",
-                thumbnailUrl = null,
-                videoOptions = emptyList(),
-                audioOptions = listOf(
+                thumbnailUrl = url,
+                imageOptions = listOf(
                     QualityOption(
-                        id = "direct_audio",
-                        format = MediaFormat.MP3,
-                        label = "Audio Asli (${ext.uppercase()})",
-                        subLabel = "${ext.uppercase()} • Unduhan Langsung",
-                        resolutionOrBitrate = "Asli",
+                        id = "direct_gif_img",
+                        format = MediaFormat.IMAGE,
+                        label = "Gambar GIF Asli",
+                        subLabel = "GIF • Kualitas Penuh",
+                        resolutionOrBitrate = "GIF",
                         downloadUrl = url,
-                        fileExtension = ext,
+                        fileExtension = "gif",
                         estimatedSizeBytes = contentLength,
                         isNoWatermark = true,
+                        previewUrl = url,
+                        isRecommended = true
+                    )
+                ),
+                livePhotoOptions = listOf(
+                    QualityOption(
+                        id = "direct_gif_live",
+                        format = MediaFormat.LIVE_PHOTO,
+                        label = "Foto Live / GIF Animasi",
+                        subLabel = "GIF • Animasi Bergerak",
+                        resolutionOrBitrate = "LiveGIF",
+                        downloadUrl = url,
+                        fileExtension = "gif",
+                        estimatedSizeBytes = contentLength,
+                        isNoWatermark = true,
+                        previewUrl = url,
                         isRecommended = true
                     )
                 ),
                 isNoWatermarkVerified = true,
                 sourceEngine = "Direct HTTP"
             )
-        } else {
-            ResolvedMedia(
+
+            isImage -> {
+                val ext = when {
+                    contentType.contains("png") || lowerUrl.contains(".png") -> "png"
+                    contentType.contains("webp") || lowerUrl.contains(".webp") -> "webp"
+                    else -> "jpg"
+                }
+                ResolvedMedia(
+                    originalUrl = url,
+                    platform = SocialPlatform.DIRECT_MEDIA,
+                    title = fileName,
+                    authorName = "Sumber Langsung",
+                    thumbnailUrl = url,
+                    imageOptions = listOf(
+                        QualityOption(
+                            id = "direct_image",
+                            format = MediaFormat.IMAGE,
+                            label = "Gambar Asli (${ext.uppercase()})",
+                            subLabel = "${ext.uppercase()} • Resolusi Penuh",
+                            resolutionOrBitrate = "Asli",
+                            downloadUrl = url,
+                            fileExtension = ext,
+                            estimatedSizeBytes = contentLength,
+                            isNoWatermark = true,
+                            previewUrl = url,
+                            isRecommended = true
+                        )
+                    ),
+                    isNoWatermarkVerified = true,
+                    sourceEngine = "Direct HTTP"
+                )
+            }
+
+            isAudio -> {
+                val ext = when {
+                    lowerUrl.contains(".mp3") || contentType.contains("mpeg") -> "mp3"
+                    lowerUrl.contains(".m4a") -> "m4a"
+                    else -> "mp3"
+                }
+                ResolvedMedia(
+                    originalUrl = url,
+                    platform = SocialPlatform.DIRECT_MEDIA,
+                    title = fileName,
+                    authorName = "Sumber Langsung",
+                    audioOptions = listOf(
+                        QualityOption(
+                            id = "direct_audio",
+                            format = MediaFormat.MP3,
+                            label = "Audio Asli (${ext.uppercase()})",
+                            subLabel = "${ext.uppercase()} • Unduhan Langsung",
+                            resolutionOrBitrate = "Asli",
+                            downloadUrl = url,
+                            fileExtension = ext,
+                            estimatedSizeBytes = contentLength,
+                            isNoWatermark = true,
+                            isRecommended = true
+                        )
+                    ),
+                    isNoWatermarkVerified = true,
+                    sourceEngine = "Direct HTTP"
+                )
+            }
+
+            else -> ResolvedMedia(
                 originalUrl = url,
                 platform = SocialPlatform.DIRECT_MEDIA,
-                title = URLDecoder.decode(fileName, "UTF-8"),
+                title = fileName,
                 authorName = "Sumber Langsung",
-                thumbnailUrl = null,
                 videoOptions = listOf(
                     QualityOption(
                         id = "direct_video",
@@ -739,27 +1161,25 @@ class MediaResolver(
             ?: Regex("\"(?:hd_src_no_ratelimit|hd_src|sd_src|playable_url_quality_hd|playable_url)\"\\s*:\\s*\"([^\"]+)\"")
                 .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeJsonUrl)
 
-        if (ogVideo.isNullOrBlank()) {
+        val ogImage = extractMetaContent(html, "og:image:secure_url")
+            ?: extractMetaContent(html, "og:image")
+
+        if (ogVideo.isNullOrBlank() && ogImage.isNullOrBlank()) {
             val hint = when (platform) {
                 SocialPlatform.YOUTUBE -> "YouTube memerlukan server Cobalt di Setelan agar stream HD & MP3 dapat diekstrak."
                 SocialPlatform.FACEBOOK -> "Video Facebook ini privat atau memerlukan server Cobalt di Setelan."
-                else -> "Media video tidak ditemukan pada tautan tersebut. Pastikan postingan bersifat publik."
+                else -> "Media video atau gambar tidak ditemukan pada tautan tersebut. Pastikan postingan bersifat publik."
             }
             throw IllegalStateException(hint)
         }
 
-        val cleanVideoUrl = unescapeHtml(ogVideo)
+        val cleanVideoUrl = ogVideo?.let(::unescapeHtml)
+        val cleanImageUrl = ogImage?.let(::unescapeHtml)
         val title = extractMetaContent(html, "og:title")?.let(::unescapeHtml)
             ?: "Media ${platform.displayName}"
-        val thumb = extractMetaContent(html, "og:image")?.let(::unescapeHtml)
 
-        return ResolvedMedia(
-            originalUrl = url,
-            platform = platform,
-            title = title.take(120),
-            authorName = platform.displayName,
-            thumbnailUrl = thumb,
-            videoOptions = listOf(
+        val videoOptions = if (!cleanVideoUrl.isNullOrBlank()) {
+            listOf(
                 QualityOption(
                     id = "og_vid",
                     format = MediaFormat.MP4,
@@ -771,8 +1191,11 @@ class MediaResolver(
                     isNoWatermark = true,
                     isRecommended = true
                 )
-            ),
-            audioOptions = listOf(
+            )
+        } else emptyList()
+
+        val audioOptions = if (!cleanVideoUrl.isNullOrBlank()) {
+            listOf(
                 QualityOption(
                     id = "og_audio",
                     format = MediaFormat.MP3,
@@ -785,10 +1208,67 @@ class MediaResolver(
                     requiresAudioExtraction = true,
                     isRecommended = true
                 )
-            ),
+            )
+        } else emptyList()
+
+        val imageOptions = if (!cleanImageUrl.isNullOrBlank()) {
+            listOf(
+                QualityOption(
+                    id = "og_img",
+                    format = MediaFormat.IMAGE,
+                    label = "Gambar HD Asli",
+                    subLabel = "JPG • Resolusi Penuh",
+                    resolutionOrBitrate = "GambarHD",
+                    downloadUrl = cleanImageUrl,
+                    fileExtension = guessImageExtension(cleanImageUrl),
+                    isNoWatermark = true,
+                    previewUrl = cleanImageUrl,
+                    isRecommended = true
+                )
+            )
+        } else emptyList()
+
+        val livePhotoOptions = if (!cleanVideoUrl.isNullOrBlank() && !cleanImageUrl.isNullOrBlank()) {
+            listOf(
+                QualityOption(
+                    id = "og_live_motion",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = "Foto Live Android (Motion JPG)",
+                    subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                    resolutionOrBitrate = "LiveJPG",
+                    downloadUrl = cleanVideoUrl,
+                    fileExtension = "jpg",
+                    isNoWatermark = true,
+                    stillImageUrlForLivePhoto = cleanImageUrl,
+                    previewUrl = cleanImageUrl,
+                    isRecommended = true
+                )
+            )
+        } else emptyList()
+
+        return ResolvedMedia(
+            originalUrl = url,
+            platform = platform,
+            title = title.take(120),
+            authorName = platform.displayName,
+            thumbnailUrl = cleanImageUrl,
+            videoOptions = videoOptions,
+            audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
             isNoWatermarkVerified = true,
             sourceEngine = "OpenGraph Extractor"
         )
+    }
+
+    private fun guessImageExtension(url: String): String {
+        val clean = url.substringBefore("?").lowercase()
+        return when {
+            clean.endsWith(".png") -> "png"
+            clean.endsWith(".webp") -> "webp"
+            clean.endsWith(".gif") -> "gif"
+            else -> "jpg"
+        }
     }
 
     private fun fetchText(url: String, userAgent: String): String {

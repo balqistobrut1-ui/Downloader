@@ -131,7 +131,8 @@ fun ClipFetchApp(viewModel: MainViewModel) {
         downloads.filter {
             it.status == DownloadStatus.DOWNLOADING.name ||
                 it.status == DownloadStatus.QUEUED.name ||
-                it.status == DownloadStatus.EXTRACTING_AUDIO.name
+                it.status == DownloadStatus.EXTRACTING_AUDIO.name ||
+                it.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
         }
     }
 
@@ -282,6 +283,7 @@ fun ClipFetchApp(viewModel: MainViewModel) {
                                 onSelectFormat = viewModel::selectFormat,
                                 onSelectQuality = viewModel::selectQuality,
                                 onStartDownload = viewModel::startSelectedDownload,
+                                onDownloadAllImages = viewModel::downloadAllImages,
                                 onCancelDownload = viewModel::cancelDownload,
                                 onNavigateToLibrary = { navigateTo(ROUTE_LIBRARY) }
                             )

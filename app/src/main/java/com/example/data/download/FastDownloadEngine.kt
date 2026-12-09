@@ -2,6 +2,8 @@ package com.example.data.download
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat as AndroidMediaFormat
@@ -21,11 +23,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -57,16 +61,22 @@ class FastDownloadEngine(
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 
+    private enum class MediaStoreKind { VIDEO, AUDIO, IMAGE }
+
     suspend fun downloadAndSave(
         fileName: String,
         option: QualityOption,
         multiThread: Boolean,
         threadCount: Int,
         onProgress: suspend (DownloadProgress) -> Unit,
-        onExtractingAudio: suspend () -> Unit
+        onExtractingAudio: suspend () -> Unit,
+        onBuildingLivePhoto: suspend () -> Unit
     ): CompletedFileResult = withContext(Dispatchers.IO) {
-        val tempDownloadFile = File(context.cacheDir, "dl_${System.currentTimeMillis()}.tmp")
-        val tempExtractedFile = File(context.cacheDir, "audio_${System.currentTimeMillis()}.m4a")
+        val stamp = System.currentTimeMillis()
+        val tempDownloadFile = File(context.cacheDir, "dl_$stamp.tmp")
+        val tempExtractedFile = File(context.cacheDir, "audio_$stamp.m4a")
+        val tempStillImageFile = File(context.cacheDir, "still_$stamp.tmp")
+        val tempLivePhotoFile = File(context.cacheDir, "live_$stamp.jpg")
 
         try {
             val probe = probeRemoteFile(option.downloadUrl)
@@ -93,19 +103,70 @@ class FastDownloadEngine(
 
             val finalSourceFile: File
             val finalMimeType: String
-            val isAudioTarget = option.format == MediaFormat.MP3
+            val storeKind: MediaStoreKind
 
-            if (option.requiresAudioExtraction) {
-                onExtractingAudio()
-                extractAudioTrackToM4a(tempDownloadFile, tempExtractedFile)
-                finalSourceFile = tempExtractedFile
-                finalMimeType = "audio/mp4"
-            } else {
-                finalSourceFile = tempDownloadFile
-                finalMimeType = when (option.fileExtension.lowercase()) {
-                    "mp3" -> "audio/mpeg"
-                    "m4a" -> "audio/mp4"
-                    else -> "video/mp4"
+            when {
+                option.requiresAudioExtraction -> {
+                    onExtractingAudio()
+                    extractAudioTrackToM4a(tempDownloadFile, tempExtractedFile)
+                    finalSourceFile = tempExtractedFile
+                    finalMimeType = "audio/mp4"
+                    storeKind = MediaStoreKind.AUDIO
+                }
+
+                !option.stillImageUrlForLivePhoto.isNullOrBlank() -> {
+                    onBuildingLivePhoto()
+                    downloadSingleStream(
+                        url = option.stillImageUrlForLivePhoto,
+                        destFile = tempStillImageFile,
+                        expectedTotalBytes = -1L,
+                        onProgress = {}
+                    )
+                    buildMotionPhotoJpg(
+                        stillImageFile = tempStillImageFile,
+                        motionVideoFile = tempDownloadFile,
+                        destMotionJpg = tempLivePhotoFile
+                    )
+                    finalSourceFile = tempLivePhotoFile
+                    finalMimeType = "image/jpeg"
+                    storeKind = MediaStoreKind.IMAGE
+                }
+
+                option.format == MediaFormat.IMAGE -> {
+                    finalSourceFile = tempDownloadFile
+                    finalMimeType = when (option.fileExtension.lowercase()) {
+                        "png" -> "image/png"
+                        "webp" -> "image/webp"
+                        "gif" -> "image/gif"
+                        else -> "image/jpeg"
+                    }
+                    storeKind = MediaStoreKind.IMAGE
+                }
+
+                option.format == MediaFormat.LIVE_PHOTO -> {
+                    finalSourceFile = tempDownloadFile
+                    if (option.fileExtension.equals("gif", ignoreCase = true)) {
+                        finalMimeType = "image/gif"
+                        storeKind = MediaStoreKind.IMAGE
+                    } else {
+                        finalMimeType = "video/mp4"
+                        storeKind = MediaStoreKind.VIDEO
+                    }
+                }
+
+                option.format == MediaFormat.MP3 -> {
+                    finalSourceFile = tempDownloadFile
+                    finalMimeType = when (option.fileExtension.lowercase()) {
+                        "mp3" -> "audio/mpeg"
+                        else -> "audio/mp4"
+                    }
+                    storeKind = MediaStoreKind.AUDIO
+                }
+
+                else -> {
+                    finalSourceFile = tempDownloadFile
+                    finalMimeType = "video/mp4"
+                    storeKind = MediaStoreKind.VIDEO
                 }
             }
 
@@ -113,7 +174,7 @@ class FastDownloadEngine(
                 sourceFile = finalSourceFile,
                 displayName = fileName,
                 mimeType = finalMimeType,
-                isAudio = isAudioTarget
+                kind = storeKind
             )
 
             CompletedFileResult(
@@ -123,6 +184,8 @@ class FastDownloadEngine(
         } finally {
             tempDownloadFile.delete()
             tempExtractedFile.delete()
+            tempStillImageFile.delete()
+            tempLivePhotoFile.delete()
         }
     }
 
@@ -259,6 +322,86 @@ class FastDownloadEngine(
         }
     }
 
+    /**
+     * Builds a Google Photos / Android compatible Motion Photo (.jpg) by normalizing the still image
+     * to JPEG, injecting the standard XMP Container:Directory + GCamera:MotionPhoto APP1 segment,
+     * and appending the raw MP4 motion video bytes right after JPEG EOI.
+     */
+    private fun buildMotionPhotoJpg(
+        stillImageFile: File,
+        motionVideoFile: File,
+        destMotionJpg: File
+    ) {
+        val bitmap = BitmapFactory.decodeFile(stillImageFile.absolutePath)
+            ?: throw IllegalStateException("Gagal memproses gambar dasar untuk Foto Live.")
+        val jpegBuffer = ByteArrayOutputStream()
+        try {
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, jpegBuffer)
+        } finally {
+            bitmap.recycle()
+        }
+        val cleanJpeg = jpegBuffer.toByteArray()
+        if (cleanJpeg.size < 4 || cleanJpeg[0] != 0xFF.toByte() || cleanJpeg[1] != 0xD8.toByte()) {
+            throw IllegalStateException("Format JPEG tidak valid untuk Foto Live.")
+        }
+
+        val videoLength = motionVideoFile.length()
+        val xmpXml = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/">
+             <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about=""
+                xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+                xmlns:Container="http://ns.google.com/photos/1.0/container/"
+                xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+                GCamera:MotionPhoto="1"
+                GCamera:MotionPhotoVersion="1"
+                GCamera:MotionPhotoPresentationTimestampUs="0">
+               <Container:Directory>
+                <rdf:Seq>
+                 <rdf:li rdf:parseType="Resource">
+                  <Container:Item
+                    Item:Mime="image/jpeg"
+                    Item:Semantic="Primary"
+                    Item:Length="0"
+                    Item:Padding="0"/>
+                 </rdf:li>
+                 <rdf:li rdf:parseType="Resource">
+                  <Container:Item
+                    Item:Mime="video/mp4"
+                    Item:Semantic="MotionPhoto"
+                    Item:Length="$videoLength"/>
+                 </rdf:li>
+                </rdf:Seq>
+               </Container:Directory>
+              </rdf:Description>
+             </rdf:RDF>
+            </x:xmpmeta>
+        """.trimIndent()
+
+        val xmpHeader = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.US_ASCII)
+        val xmpBody = xmpXml.toByteArray(StandardCharsets.UTF_8)
+        val segmentPayloadSize = xmpHeader.size + xmpBody.size + 2 // +2 for length bytes themselves
+
+        FileOutputStream(destMotionJpg).use { out ->
+            // Write JPEG SOI (FF D8)
+            out.write(cleanJpeg, 0, 2)
+            // Write APP1 XMP segment (FF E1 + 2-byte big-endian length + header + body)
+            out.write(0xFF)
+            out.write(0xE1)
+            out.write((segmentPayloadSize shr 8) and 0xFF)
+            out.write(segmentPayloadSize and 0xFF)
+            out.write(xmpHeader)
+            out.write(xmpBody)
+            // Write rest of JPEG
+            out.write(cleanJpeg, 2, cleanJpeg.size - 2)
+            // Append MP4 motion bytes
+            FileInputStream(motionVideoFile).use { videoIn ->
+                videoIn.copyTo(out, BUFFER_SIZE)
+            }
+            out.flush()
+        }
+    }
+
     private fun extractAudioTrackToM4a(sourceMp4: File, destM4a: File) {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -313,19 +456,19 @@ class FastDownloadEngine(
         sourceFile: File,
         displayName: String,
         mimeType: String,
-        isAudio: Boolean
+        kind: MediaStoreKind
     ): Uri {
         val resolver = context.contentResolver
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val collection = if (isAudio) {
-                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val collection = when (kind) {
+                MediaStoreKind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                MediaStoreKind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                MediaStoreKind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
-            val relativeDir = if (isAudio) {
-                "${Environment.DIRECTORY_MUSIC}/ClipFetch"
-            } else {
-                "${Environment.DIRECTORY_MOVIES}/ClipFetch"
+            val relativeDir = when (kind) {
+                MediaStoreKind.AUDIO -> "${Environment.DIRECTORY_MUSIC}/ClipFetch"
+                MediaStoreKind.IMAGE -> "${Environment.DIRECTORY_PICTURES}/ClipFetch"
+                MediaStoreKind.VIDEO -> "${Environment.DIRECTORY_MOVIES}/ClipFetch"
             }
 
             val values = ContentValues().apply {
@@ -355,7 +498,11 @@ class FastDownloadEngine(
             }
         } else {
             val baseDir = Environment.getExternalStoragePublicDirectory(
-                if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                when (kind) {
+                    MediaStoreKind.AUDIO -> Environment.DIRECTORY_MUSIC
+                    MediaStoreKind.IMAGE -> Environment.DIRECTORY_PICTURES
+                    MediaStoreKind.VIDEO -> Environment.DIRECTORY_MOVIES
+                }
             )
             val appDir = File(baseDir, "ClipFetch").apply { mkdirs() }
             val targetFile = File(appDir, displayName)

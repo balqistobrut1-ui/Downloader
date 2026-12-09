@@ -34,11 +34,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MotionPhotosOn
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
@@ -103,6 +106,7 @@ fun HomeScreen(
     onSelectFormat: (MediaFormat) -> Unit,
     onSelectQuality: (String) -> Unit,
     onStartDownload: () -> Unit,
+    onDownloadAllImages: () -> Unit,
     onCancelDownload: (String) -> Unit,
     onNavigateToLibrary: () -> Unit,
     modifier: Modifier = Modifier
@@ -198,7 +202,8 @@ fun HomeScreen(
                             selectedQualityId = uiState.selectedQualityId,
                             onSelectFormat = onSelectFormat,
                             onSelectQuality = onSelectQuality,
-                            onStartDownload = onStartDownload
+                            onStartDownload = onStartDownload,
+                            onDownloadAllImages = onDownloadAllImages
                         )
                     }
                 }
@@ -300,7 +305,7 @@ private fun HeroBannerCard() {
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("TikTok No-WM", "IG Reels", "X / Twitter", "Reddit", "MP4 / MP3").forEach { tag ->
+                    listOf("MP4 HD", "MP3 Audio", "Foto & Slide", "Foto Live", "Tanpa WM").forEach { tag ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
@@ -356,7 +361,7 @@ private fun LinkInputCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Tautan Video / Audio",
+                        text = "Tautan Video, Foto & Audio",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -521,7 +526,8 @@ private fun ActiveDownloadsBanner(
                 val progress = if (item.totalBytes > 0L) {
                     (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
                 } else 0f
-                val isExtracting = item.status == DownloadStatus.EXTRACTING_AUDIO.name
+                val isProcessing = item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
+                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -539,7 +545,11 @@ private fun ActiveDownloadsBanner(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (isExtracting) "Ekstrak Audio…" else formatSpeed(item.speedBytesPerSec),
+                            text = when (item.status) {
+                                DownloadStatus.EXTRACTING_AUDIO.name -> "Ekstrak Audio…"
+                                DownloadStatus.BUILDING_LIVE_PHOTO.name -> "Merakit Foto Live…"
+                                else -> formatSpeed(item.speedBytesPerSec)
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary
                         )
@@ -555,7 +565,7 @@ private fun ActiveDownloadsBanner(
                         }
                     }
 
-                    if (isExtracting || item.totalBytes <= 0L) {
+                    if (isProcessing || item.totalBytes <= 0L) {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -666,13 +676,10 @@ private fun ResolvedMediaCard(
     selectedQualityId: String?,
     onSelectFormat: (MediaFormat) -> Unit,
     onSelectQuality: (String) -> Unit,
-    onStartDownload: () -> Unit
+    onStartDownload: () -> Unit,
+    onDownloadAllImages: () -> Unit
 ) {
-    val activeOptions = if (selectedFormat == MediaFormat.MP4) {
-        media.videoOptions
-    } else {
-        media.audioOptions
-    }
+    val activeOptions = media.optionsFor(selectedFormat)
     val chosenOption = activeOptions.firstOrNull { it.id == selectedQualityId } ?: activeOptions.firstOrNull()
 
     Card(
@@ -709,7 +716,11 @@ private fun ResolvedMediaCard(
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Filled.VideoFile,
+                            imageVector = if (media.videoOptions.isEmpty() && media.imageOptions.isNotEmpty()) {
+                                Icons.Filled.Image
+                            } else {
+                                Icons.Filled.VideoFile
+                            },
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(34.dp)
@@ -809,43 +820,57 @@ private fun ResolvedMediaCard(
                 }
             }
 
-            // Format Switcher: MP4 vs MP3
+            // Format Switcher: Video MP4, Audio MP3, Gambar, Foto Live
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.medium)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .horizontalScroll(rememberScrollState())
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FormatSegmentButton(
-                    label = "Video MP4 (${media.videoOptions.size})",
+                    label = "Video (${media.videoOptions.size})",
                     icon = Icons.Filled.VideoFile,
                     selected = selectedFormat == MediaFormat.MP4,
                     enabled = media.videoOptions.isNotEmpty(),
                     onClick = { onSelectFormat(MediaFormat.MP4) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("format_mp4_tab")
+                    modifier = Modifier.testTag("format_mp4_tab")
                 )
                 FormatSegmentButton(
-                    label = "Audio MP3 (${media.audioOptions.size})",
+                    label = "Gambar (${media.imageOptions.size})",
+                    icon = Icons.Filled.Image,
+                    selected = selectedFormat == MediaFormat.IMAGE,
+                    enabled = media.imageOptions.isNotEmpty(),
+                    onClick = { onSelectFormat(MediaFormat.IMAGE) },
+                    modifier = Modifier.testTag("format_image_tab")
+                )
+                FormatSegmentButton(
+                    label = "Foto Live (${media.livePhotoOptions.size})",
+                    icon = Icons.Filled.MotionPhotosOn,
+                    selected = selectedFormat == MediaFormat.LIVE_PHOTO,
+                    enabled = media.livePhotoOptions.isNotEmpty(),
+                    onClick = { onSelectFormat(MediaFormat.LIVE_PHOTO) },
+                    modifier = Modifier.testTag("format_live_photo_tab")
+                )
+                FormatSegmentButton(
+                    label = "Audio (${media.audioOptions.size})",
                     icon = Icons.Filled.MusicNote,
                     selected = selectedFormat == MediaFormat.MP3,
                     enabled = media.audioOptions.isNotEmpty(),
                     onClick = { onSelectFormat(MediaFormat.MP3) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("format_mp3_tab")
+                    modifier = Modifier.testTag("format_mp3_tab")
                 )
             }
 
-            // Quality Selector List
+            // Section Title
             Text(
-                text = if (selectedFormat == MediaFormat.MP4) {
-                    stringResource(R.string.section_video_quality)
-                } else {
-                    stringResource(R.string.section_audio_quality)
+                text = when (selectedFormat) {
+                    MediaFormat.MP4 -> stringResource(R.string.section_video_quality)
+                    MediaFormat.MP3 -> stringResource(R.string.section_audio_quality)
+                    MediaFormat.IMAGE -> stringResource(R.string.section_image_quality)
+                    MediaFormat.LIVE_PHOTO -> stringResource(R.string.section_live_photo_quality)
                 },
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface
@@ -858,6 +883,29 @@ private fun ResolvedMediaCard(
                         selected = option.id == chosenOption?.id,
                         onClick = { onSelectQuality(option.id) }
                     )
+                }
+            }
+
+            if (selectedFormat == MediaFormat.IMAGE && media.imageOptions.size > 1) {
+                FilledTonalButton(
+                    onClick = onDownloadAllImages,
+                    shape = MaterialTheme.shapes.medium,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("download_all_images_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Collections,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Unduh Semua Foto Sekaligus (${media.imageOptions.size})")
                 }
             }
 
@@ -912,11 +960,11 @@ private fun FormatSegmentButton(
 
     Row(
         modifier = modifier
-            .height(48.dp)
+            .height(46.dp)
             .clip(MaterialTheme.shapes.small)
             .background(bgColor)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -924,7 +972,7 @@ private fun FormatSegmentButton(
             imageVector = icon,
             contentDescription = null,
             tint = contentColor,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(17.dp)
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
@@ -972,6 +1020,18 @@ private fun QualityOptionRow(
             tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(22.dp)
         )
+
+        if (!option.previewUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = option.previewUrl,
+                contentDescription = option.label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            )
+        }
 
         Column(
             modifier = Modifier.weight(1f),
@@ -1044,20 +1104,20 @@ private fun QuickGuideSection() {
             FeatureRow(
                 icon = Icons.Filled.Shield,
                 tint = MaterialTheme.colorScheme.tertiary,
-                title = "Video Bersih Tanpa Watermark",
-                desc = "Otomatis memilih stream asli HD tanpa logo atau tanda air pengganggu."
+                title = "Video & Foto Bersih Tanpa Watermark",
+                desc = "Otomatis memilih stream asli HD serta foto/carousel TikTok & IG tanpa tanda air."
             )
             FeatureRow(
                 icon = Icons.Filled.HighQuality,
                 tint = MaterialTheme.colorScheme.primary,
-                title = "Pilih Kualitas MP4 & Audio MP3",
-                desc = "Atur resolusi 1080p/720p/480p atau simpan musik MP3 & ekstrak audio HQ."
+                title = "Video MP4, Audio MP3, Gambar & Foto Live",
+                desc = "Simpan video 1080p, audio MP3/M4A, slide foto HD, hingga Android Motion Photo (Foto Live)."
             )
             FeatureRow(
                 icon = Icons.Filled.Bolt,
                 tint = MaterialTheme.colorScheme.secondary,
                 title = "Mesin Multi-Thread & Bagikan Langsung",
-                desc = "Unduh paralel lebih ngebut atau bagikan link langsung dari TikTok & IG ke ClipFetch."
+                desc = "Unduh paralel lebih ngebut atau bagikan link langsung dari TikTok, IG & X ke ClipFetch."
             )
         }
     }

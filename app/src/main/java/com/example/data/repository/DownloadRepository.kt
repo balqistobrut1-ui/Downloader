@@ -42,17 +42,22 @@ class DownloadRepository(
             .replace(Regex("[^a-zA-Z0-9._\\- ]"), "")
             .trim()
             .replace(Regex("\\s+"), "_")
-            .take(48)
-            .ifBlank { "ClipFetch_${System.currentTimeMillis()}" }
-        val fileName = "${safeTitle}_${option.resolutionOrBitrate}.${option.fileExtension}"
+            .take(40)
+            .ifBlank { "ClipFetch" }
+        val shortStamp = (System.currentTimeMillis() % 100000L)
+        val fileName = "${safeTitle}_${option.resolutionOrBitrate}_$shortStamp.${option.fileExtension}"
 
         val entity = DownloadEntity(
             id = downloadId,
-            title = media.title,
+            title = if (media.imageOptions.size > 1 && option.format == com.example.data.model.MediaFormat.IMAGE) {
+                "${media.title} (${option.label})"
+            } else {
+                media.title
+            },
             authorName = media.authorName,
             platform = media.platform.displayName,
             originalUrl = media.originalUrl,
-            thumbnailUrl = media.thumbnailUrl,
+            thumbnailUrl = option.previewUrl ?: media.thumbnailUrl,
             format = option.format.name,
             qualityLabel = option.label,
             fileExtension = option.fileExtension,
@@ -91,6 +96,15 @@ class DownloadRepository(
                             totalBytes = entity.totalBytes,
                             speedBytesPerSec = 0L,
                             status = DownloadStatus.EXTRACTING_AUDIO.name
+                        )
+                    },
+                    onBuildingLivePhoto = {
+                        dao.updateProgress(
+                            id = downloadId,
+                            downloadedBytes = entity.totalBytes,
+                            totalBytes = entity.totalBytes,
+                            speedBytesPerSec = 0L,
+                            status = DownloadStatus.BUILDING_LIVE_PHOTO.name
                         )
                     }
                 )
