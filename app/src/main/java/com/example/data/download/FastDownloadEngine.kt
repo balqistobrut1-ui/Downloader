@@ -70,21 +70,26 @@ class FastDownloadEngine(
         threadCount: Int,
         onProgress: suspend (DownloadProgress) -> Unit,
         onExtractingAudio: suspend () -> Unit,
-        onBuildingLivePhoto: suspend () -> Unit
+        onBuildingLivePhoto: suspend () -> Unit,
+        onMuxingVideo: suspend () -> Unit
     ): CompletedFileResult = withContext(Dispatchers.IO) {
         val stamp = System.currentTimeMillis()
         val tempDownloadFile = File(context.cacheDir, "dl_$stamp.tmp")
         val tempExtractedFile = File(context.cacheDir, "audio_$stamp.m4a")
         val tempStillImageFile = File(context.cacheDir, "still_$stamp.tmp")
         val tempLivePhotoFile = File(context.cacheDir, "live_$stamp.jpg")
+        val tempSeparateAudioFile = File(context.cacheDir, "sepaudio_$stamp.m4a")
+        val tempMuxedMp4File = File(context.cacheDir, "muxed_$stamp.mp4")
 
         try {
-            val probe = probeRemoteFile(option.downloadUrl)
+            val headers = option.requestHeaders
+            val probe = probeRemoteFile(option.downloadUrl, headers)
             val totalBytes = probe.contentLength
 
             if (multiThread && probe.supportsRanges && totalBytes >= CHUNK_THRESHOLD_BYTES) {
                 downloadMultiPart(
                     url = option.downloadUrl,
+                    headers = headers,
                     destFile = tempDownloadFile,
                     totalBytes = totalBytes,
                     threads = threadCount.coerceIn(2, 6),
@@ -93,6 +98,7 @@ class FastDownloadEngine(
             } else {
                 downloadSingleStream(
                     url = option.downloadUrl,
+                    headers = headers,
                     destFile = tempDownloadFile,
                     expectedTotalBytes = totalBytes,
                     onProgress = onProgress
@@ -106,6 +112,25 @@ class FastDownloadEngine(
             val storeKind: MediaStoreKind
 
             when {
+                !option.separateAudioUrlForMuxing.isNullOrBlank() -> {
+                    onMuxingVideo()
+                    downloadSingleStream(
+                        url = option.separateAudioUrlForMuxing,
+                        headers = headers,
+                        destFile = tempSeparateAudioFile,
+                        expectedTotalBytes = -1L,
+                        onProgress = {}
+                    )
+                    muxVideoAndAudioToMp4(
+                        videoFile = tempDownloadFile,
+                        audioFile = tempSeparateAudioFile,
+                        destMp4 = tempMuxedMp4File
+                    )
+                    finalSourceFile = tempMuxedMp4File
+                    finalMimeType = "video/mp4"
+                    storeKind = MediaStoreKind.VIDEO
+                }
+
                 option.requiresAudioExtraction -> {
                     onExtractingAudio()
                     extractAudioTrackToM4a(tempDownloadFile, tempExtractedFile)
@@ -118,6 +143,7 @@ class FastDownloadEngine(
                     onBuildingLivePhoto()
                     downloadSingleStream(
                         url = option.stillImageUrlForLivePhoto,
+                        headers = headers,
                         destFile = tempStillImageFile,
                         expectedTotalBytes = -1L,
                         onProgress = {}
@@ -186,6 +212,8 @@ class FastDownloadEngine(
             tempExtractedFile.delete()
             tempStillImageFile.delete()
             tempLivePhotoFile.delete()
+            tempSeparateAudioFile.delete()
+            tempMuxedMp4File.delete()
         }
     }
 
@@ -194,11 +222,19 @@ class FastDownloadEngine(
         val supportsRanges: Boolean
     )
 
-    private fun probeRemoteFile(url: String): ProbeResult {
+    private fun Request.Builder.applyHeaders(headers: Map<String, String>): Request.Builder {
+        if (!headers.containsKey("User-Agent")) {
+            header("User-Agent", USER_AGENT)
+        }
+        headers.forEach { (k, v) -> header(k, v) }
+        return this
+    }
+
+    private fun probeRemoteFile(url: String, headers: Map<String, String>): ProbeResult {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", USER_AGENT)
+                .applyHeaders(headers)
                 .head()
                 .build()
             client.newCall(req).execute().use { resp ->
@@ -211,6 +247,7 @@ class FastDownloadEngine(
 
     private suspend fun downloadMultiPart(
         url: String,
+        headers: Map<String, String>,
         destFile: File,
         totalBytes: Long,
         threads: Int,
@@ -232,7 +269,7 @@ class FastDownloadEngine(
                 async(Dispatchers.IO) {
                     val req = Request.Builder()
                         .url(url)
-                        .header("User-Agent", USER_AGENT)
+                        .applyHeaders(headers)
                         .header("Range", "bytes=$start-$end")
                         .get()
                         .build()
@@ -275,13 +312,14 @@ class FastDownloadEngine(
 
     private suspend fun downloadSingleStream(
         url: String,
+        headers: Map<String, String>,
         destFile: File,
         expectedTotalBytes: Long,
         onProgress: suspend (DownloadProgress) -> Unit
     ) {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", USER_AGENT)
+            .applyHeaders(headers)
             .get()
             .build()
 
@@ -323,10 +361,90 @@ class FastDownloadEngine(
     }
 
     /**
-     * Builds a Google Photos / Android compatible Motion Photo (.jpg) by normalizing the still image
-     * to JPEG, injecting the standard XMP Container:Directory + GCamera:MotionPhoto APP1 segment,
-     * and appending the raw MP4 motion video bytes right after JPEG EOI.
+     * Muxes separate DASH video + audio streams (e.g. from Bstation/Bilibili) into a single MP4.
      */
+    private fun muxVideoAndAudioToMp4(
+        videoFile: File,
+        audioFile: File,
+        destMp4: File
+    ) {
+        val videoExtractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+
+        try {
+            videoExtractor.setDataSource(videoFile.absolutePath)
+            var vTrackIdx = -1
+            var vFormat: AndroidMediaFormat? = null
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                if (fmt.getString(AndroidMediaFormat.KEY_MIME).orEmpty().startsWith("video/")) {
+                    vTrackIdx = i
+                    vFormat = fmt
+                    break
+                }
+            }
+            if (vTrackIdx == -1 || vFormat == null) {
+                throw IllegalStateException("Trek video tidak ditemukan untuk penggabungan MP4.")
+            }
+            videoExtractor.selectTrack(vTrackIdx)
+
+            audioExtractor.setDataSource(audioFile.absolutePath)
+            var aTrackIdx = -1
+            var aFormat: AndroidMediaFormat? = null
+            for (i in 0 until audioExtractor.trackCount) {
+                val fmt = audioExtractor.getTrackFormat(i)
+                if (fmt.getString(AndroidMediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                    aTrackIdx = i
+                    aFormat = fmt
+                    break
+                }
+            }
+
+            muxer = MediaMuxer(destMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxVideoTrack = muxer.addTrack(vFormat)
+            val muxAudioTrack = if (aTrackIdx != -1 && aFormat != null) {
+                audioExtractor.selectTrack(aTrackIdx)
+                muxer.addTrack(aFormat)
+            } else -1
+
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            while (true) {
+                val size = videoExtractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                bufferInfo.offset = 0
+                bufferInfo.size = size
+                bufferInfo.presentationTimeUs = videoExtractor.sampleTime
+                bufferInfo.flags = videoExtractor.sampleFlags
+                muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                videoExtractor.advance()
+            }
+
+            if (muxAudioTrack != -1) {
+                while (true) {
+                    val size = audioExtractor.readSampleData(buffer, 0)
+                    if (size < 0) break
+                    bufferInfo.offset = 0
+                    bufferInfo.size = size
+                    bufferInfo.presentationTimeUs = audioExtractor.sampleTime
+                    bufferInfo.flags = audioExtractor.sampleFlags
+                    muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                    audioExtractor.advance()
+                }
+            }
+
+            muxer.stop()
+        } finally {
+            runCatching { muxer?.release() }
+            runCatching { videoExtractor.release() }
+            runCatching { audioExtractor.release() }
+        }
+    }
+
     private fun buildMotionPhotoJpg(
         stillImageFile: File,
         motionVideoFile: File,
@@ -380,21 +498,17 @@ class FastDownloadEngine(
 
         val xmpHeader = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.US_ASCII)
         val xmpBody = xmpXml.toByteArray(StandardCharsets.UTF_8)
-        val segmentPayloadSize = xmpHeader.size + xmpBody.size + 2 // +2 for length bytes themselves
+        val segmentPayloadSize = xmpHeader.size + xmpBody.size + 2
 
         FileOutputStream(destMotionJpg).use { out ->
-            // Write JPEG SOI (FF D8)
             out.write(cleanJpeg, 0, 2)
-            // Write APP1 XMP segment (FF E1 + 2-byte big-endian length + header + body)
             out.write(0xFF)
             out.write(0xE1)
             out.write((segmentPayloadSize shr 8) and 0xFF)
             out.write(segmentPayloadSize and 0xFF)
             out.write(xmpHeader)
             out.write(xmpBody)
-            // Write rest of JPEG
             out.write(cleanJpeg, 2, cleanJpeg.size - 2)
-            // Append MP4 motion bytes
             FileInputStream(motionVideoFile).use { videoIn ->
                 videoIn.copyTo(out, BUFFER_SIZE)
             }

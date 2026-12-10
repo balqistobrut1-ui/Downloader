@@ -48,6 +48,9 @@ class MediaResolver(
             return when {
                 lower.contains("tiktok.com") -> SocialPlatform.TIKTOK
                 lower.contains("instagram.com") || lower.contains("instagr.am") -> SocialPlatform.INSTAGRAM
+                lower.contains("pinterest.") || lower.contains("pin.it") -> SocialPlatform.PINTEREST
+                lower.contains("bilibili.tv") || lower.contains("bilibili.com") ||
+                    lower.contains("b23.tv") || lower.contains("bili.im") -> SocialPlatform.BSTATION
                 lower.contains("twitter.com") || lower.contains("x.com") || lower.contains("t.co/") -> SocialPlatform.X_TWITTER
                 lower.contains("reddit.com") || lower.contains("redd.it") -> SocialPlatform.REDDIT
                 lower.contains("facebook.com") || lower.contains("fb.watch") || lower.contains("fb.com") -> SocialPlatform.FACEBOOK
@@ -74,6 +77,8 @@ class MediaResolver(
                         SocialPlatform.FACEBOOK,
                         SocialPlatform.INSTAGRAM,
                         SocialPlatform.TIKTOK,
+                        SocialPlatform.PINTEREST,
+                        SocialPlatform.BSTATION,
                         SocialPlatform.X_TWITTER,
                         SocialPlatform.UNKNOWN
                     )
@@ -87,6 +92,8 @@ class MediaResolver(
                 when (platform) {
                     SocialPlatform.TIKTOK -> resolveTikTok(expandedUrl)
                     SocialPlatform.INSTAGRAM -> resolveInstagram(expandedUrl)
+                    SocialPlatform.PINTEREST -> resolvePinterest(expandedUrl)
+                    SocialPlatform.BSTATION -> resolveBstation(expandedUrl)
                     SocialPlatform.X_TWITTER -> resolveTwitter(expandedUrl)
                     SocialPlatform.REDDIT -> resolveReddit(expandedUrl)
                     SocialPlatform.DIRECT_MEDIA -> resolveDirectMedia(expandedUrl)
@@ -100,6 +107,9 @@ class MediaResolver(
         val lower = url.lowercase()
         val needsExpand = lower.contains("vm.tiktok.com") ||
             lower.contains("vt.tiktok.com") ||
+            lower.contains("pin.it") ||
+            lower.contains("b23.tv") ||
+            lower.contains("bili.im") ||
             lower.contains("t.co/") ||
             lower.contains("redd.it") ||
             lower.contains("fb.watch") ||
@@ -109,13 +119,752 @@ class MediaResolver(
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", MOBILE_USER_AGENT)
+                .header("User-Agent", DESKTOP_USER_AGENT)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
                 resp.request.url.toString()
             }
         }.getOrDefault(url)
+    }
+
+    private fun resolvePinterest(url: String): ResolvedMedia {
+        val pinId = Regex("/pin/(?:[^/]+--)?(\\d+)").find(url)?.groupValues?.getOrNull(1)
+            ?: Regex("pin_id=(\\d+)").find(url)?.groupValues?.getOrNull(1)
+
+        val videoCandidates = mutableListOf<Triple<Int, String, String>>() // height, label, url
+        val imageCandidates = mutableListOf<String>()
+        var title = "Pin Pinterest"
+        var authorName = "Kreator Pinterest"
+        var authorHandle: String? = null
+        var durationSeconds: Int? = null
+        var posterThumb: String? = null
+
+        // Strategy 1: Pinterest PinResource JSON API (accurate video_list & Idea Pin slides)
+        if (!pinId.isNullOrBlank()) {
+            runCatching {
+                val optionsJson = JSONObject().apply {
+                    put("options", JSONObject().apply {
+                        put("id", pinId)
+                        put("field_set_key", "unauth_react_main_pin")
+                    })
+                }
+                val apiUrl = "https://www.pinterest.com/resource/PinResource/get/?source_url=" +
+                    URLEncoder.encode("/pin/$pinId/", "UTF-8") +
+                    "&data=" + URLEncoder.encode(optionsJson.toString(), "UTF-8")
+
+                val apiReq = Request.Builder()
+                    .url(apiUrl)
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Referer", "https://www.pinterest.com/pin/$pinId/")
+                    .get()
+                    .build()
+
+                val apiBody = client.newCall(apiReq).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+
+                if (apiBody.isNotBlank()) {
+                    val dataObj = JSONObject(apiBody)
+                        .optJSONObject("resource_response")
+                        ?.optJSONObject("data")
+
+                    if (dataObj != null) {
+                        title = dataObj.optString("title", "")
+                            .ifBlank { dataObj.optString("grid_title", "") }
+                            .ifBlank { dataObj.optString("description", "") }
+                            .ifBlank { "Pin Pinterest #$pinId" }
+
+                        val pinner = dataObj.optJSONObject("pinner")
+                        if (pinner != null) {
+                            authorName = pinner.optString("full_name", "")
+                                .ifBlank { pinner.optString("username", "Kreator Pinterest") }
+                            pinner.optString("username", "").takeIf { it.isNotBlank() }?.let {
+                                authorHandle = "@$it"
+                            }
+                        }
+
+                        // Direct Pin Videos
+                        extractPinterestVideoList(
+                            videoList = dataObj.optJSONObject("videos")?.optJSONObject("video_list"),
+                            outVideos = videoCandidates,
+                            outThumb = { if (posterThumb == null) posterThumb = it },
+                            outDuration = { if (durationSeconds == null) durationSeconds = it }
+                        )
+
+                        // Idea Pin / Story Pin Multi-Page Videos & Images
+                        val storyPages = dataObj.optJSONObject("story_pin_data")?.optJSONArray("pages")
+                        if (storyPages != null) {
+                            for (p in 0 until storyPages.length()) {
+                                val blocks = storyPages.optJSONObject(p)?.optJSONArray("blocks") ?: continue
+                                for (b in 0 until blocks.length()) {
+                                    val block = blocks.optJSONObject(b) ?: continue
+                                    extractPinterestVideoList(
+                                        videoList = block.optJSONObject("video")?.optJSONObject("video_list"),
+                                        outVideos = videoCandidates,
+                                        outThumb = { if (posterThumb == null) posterThumb = it },
+                                        outDuration = { if (durationSeconds == null) durationSeconds = it }
+                                    )
+                                    val blockImg = block.optJSONObject("image")
+                                        ?.optJSONObject("images")
+                                        ?.let { imgs ->
+                                            imgs.optJSONObject("originals")?.optString("url", "")
+                                                ?.ifBlank { imgs.optJSONObject("736x")?.optString("url", "") }
+                                        }
+                                    if (!blockImg.isNullOrBlank() && blockImg.startsWith("http")) {
+                                        imageCandidates.add(blockImg)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Standard Original Image
+                        val imagesObj = dataObj.optJSONObject("images")
+                        val origUrl = imagesObj?.optJSONObject("orig")?.optString("url", "")
+                            ?.ifBlank { imagesObj.optJSONObject("736x")?.optString("url", "") }
+                        if (!origUrl.isNullOrBlank() && origUrl.startsWith("http")) {
+                            imageCandidates.add(origUrl)
+                            if (posterThumb == null) posterThumb = origUrl
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strategy 2: HTML / __PWS_DATA__ & direct pinimg video URL extraction fallback
+        if (videoCandidates.isEmpty() || imageCandidates.isEmpty()) {
+            val targetPage = if (!pinId.isNullOrBlank()) "https://www.pinterest.com/pin/$pinId/" else url
+            val html = runCatching { fetchText(targetPage, DESKTOP_USER_AGENT) }.getOrDefault("")
+            if (html.isNotBlank()) {
+                if (title == "Pin Pinterest") {
+                    title = extractMetaContent(html, "og:title")?.let(::unescapeHtml) ?: title
+                }
+                val ogImage = extractMetaContent(html, "og:image")?.let(::unescapeHtml)
+                if (posterThumb == null && !ogImage.isNullOrBlank()) {
+                    posterThumb = ogImage
+                }
+
+                // Scan for direct MP4 URLs on v*.pinimg.com
+                val mp4Regex = Regex("https?:\\\\?/\\\\?/v[0-9]*\\.pinimg\\.com\\\\?/videos\\\\?/[^\"'\\s<>]+\\.mp4")
+                mp4Regex.findAll(html).forEach { match ->
+                    val cleanMp4 = unescapeJsonUrl(match.value)
+                    val height = guessHeightFromPinterestUrl(cleanMp4)
+                    val label = when {
+                        height >= 1080 -> "1080p Full HD"
+                        height >= 720 -> "720p HD"
+                        height >= 480 -> "480p SD"
+                        else -> "360p Hemat"
+                    }
+                    videoCandidates.add(Triple(height, label, cleanMp4))
+                }
+
+                // Scan og:video if present
+                extractMetaContent(html, "og:video:secure_url")
+                    ?: extractMetaContent(html, "og:video")?.let { ogVid ->
+                        val clean = unescapeHtml(ogVid)
+                        if (clean.contains(".mp4")) {
+                            videoCandidates.add(Triple(720, "720p HD", clean))
+                        }
+                    }
+
+                // High-res original pinimg images
+                val origImgRegex = Regex("https?:\\\\?/\\\\?/i\\.pinimg\\.com\\\\?/originals\\\\?/[^\"'\\s<>]+\\.(?:jpg|jpeg|png|webp|gif)")
+                origImgRegex.findAll(html).forEach { match ->
+                    imageCandidates.add(unescapeJsonUrl(match.value))
+                }
+                if (imageCandidates.isEmpty() && !ogImage.isNullOrBlank()) {
+                    imageCandidates.add(ogImage)
+                }
+            }
+        }
+
+        val uniqueVideos = videoCandidates
+            .sortedByDescending { it.first }
+            .distinctBy { it.third }
+            .distinctBy { it.second }
+
+        val uniqueImages = imageCandidates.distinct()
+
+        if (uniqueVideos.isEmpty() && uniqueImages.isEmpty()) {
+            throw IllegalStateException("Konten Pinterest tidak ditemukan atau bersifat privat.")
+        }
+
+        val videoOptions = uniqueVideos.mapIndexed { idx, (height, label, vUrl) ->
+            QualityOption(
+                id = "pin_vid_$idx",
+                format = MediaFormat.MP4,
+                label = label,
+                subLabel = "MP4 • Tanpa Watermark",
+                resolutionOrBitrate = "${height}p",
+                downloadUrl = vUrl,
+                fileExtension = "mp4",
+                isNoWatermark = true,
+                isRecommended = idx == 0
+            )
+        }
+
+        val audioOptions = if (videoOptions.isNotEmpty()) {
+            listOf(
+                QualityOption(
+                    id = "pin_audio_192",
+                    format = MediaFormat.MP3,
+                    label = "192 kbps Audio HQ",
+                    subLabel = "M4A • Ekstrak Audio Video Pin",
+                    resolutionOrBitrate = "192k",
+                    downloadUrl = videoOptions.first().downloadUrl,
+                    fileExtension = "m4a",
+                    isNoWatermark = true,
+                    requiresAudioExtraction = true,
+                    isRecommended = true
+                )
+            )
+        } else emptyList()
+
+        val imageOptions = uniqueImages.mapIndexed { idx, imgUrl ->
+            val ext = guessImageExtension(imgUrl)
+            QualityOption(
+                id = "pin_img_$idx",
+                format = MediaFormat.IMAGE,
+                label = when {
+                    videoOptions.isNotEmpty() && idx == 0 -> "Sampul / Poster Pin (HD)"
+                    uniqueImages.size > 1 -> "Foto Slide ${idx + 1} (Asli)"
+                    else -> "Gambar Asli (${ext.uppercase()})"
+                },
+                subLabel = "${ext.uppercase()} • Resolusi Penuh Tanpa Watermark",
+                resolutionOrBitrate = "Pin${idx + 1}",
+                downloadUrl = imgUrl,
+                fileExtension = ext,
+                isNoWatermark = true,
+                previewUrl = imgUrl,
+                isRecommended = idx == 0
+            )
+        }
+
+        val livePhotoOptions = mutableListOf<QualityOption>()
+        val bestVideo = videoOptions.firstOrNull()?.downloadUrl
+        val stillImg = posterThumb ?: uniqueImages.firstOrNull()
+        if (bestVideo != null && stillImg != null) {
+            livePhotoOptions += QualityOption(
+                id = "pin_live_motion_jpg",
+                format = MediaFormat.LIVE_PHOTO,
+                label = "Foto Live Android (Motion JPG)",
+                subLabel = "JPG + MP4 • Tahan di Galeri/Google Photos",
+                resolutionOrBitrate = "LiveJPG",
+                downloadUrl = bestVideo,
+                fileExtension = "jpg",
+                isNoWatermark = true,
+                stillImageUrlForLivePhoto = stillImg,
+                previewUrl = stillImg,
+                isRecommended = true
+            )
+            livePhotoOptions += QualityOption(
+                id = "pin_live_clip_mp4",
+                format = MediaFormat.LIVE_PHOTO,
+                label = "Klip Foto Live (MP4)",
+                subLabel = "MP4 • Klip Gerak Tanpa Watermark",
+                resolutionOrBitrate = "LiveMP4",
+                downloadUrl = bestVideo,
+                fileExtension = "mp4",
+                isNoWatermark = true,
+                previewUrl = stillImg
+            )
+        } else {
+            uniqueImages.firstOrNull { guessImageExtension(it) == "gif" }?.let { gifUrl ->
+                livePhotoOptions += QualityOption(
+                    id = "pin_live_gif",
+                    format = MediaFormat.LIVE_PHOTO,
+                    label = "GIF Animasi Asli",
+                    subLabel = "GIF • Animasi Bergerak",
+                    resolutionOrBitrate = "GIF",
+                    downloadUrl = gifUrl,
+                    fileExtension = "gif",
+                    isNoWatermark = true,
+                    previewUrl = gifUrl,
+                    isRecommended = true
+                )
+            }
+        }
+
+        return ResolvedMedia(
+            originalUrl = url,
+            platform = SocialPlatform.PINTEREST,
+            title = title.take(120),
+            authorName = authorName,
+            authorHandle = authorHandle,
+            thumbnailUrl = stillImg,
+            durationSeconds = durationSeconds,
+            videoOptions = videoOptions,
+            audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            livePhotoOptions = livePhotoOptions,
+            isNoWatermarkVerified = true,
+            sourceEngine = "Pinterest Video & Media Parser"
+        )
+    }
+
+    private fun extractPinterestVideoList(
+        videoList: JSONObject?,
+        outVideos: MutableList<Triple<Int, String, String>>,
+        outThumb: (String) -> Unit,
+        outDuration: (Int) -> Unit
+    ) {
+        if (videoList == null) return
+        val keys = videoList.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val entry = videoList.optJSONObject(key) ?: continue
+            val vUrl = entry.optString("url", "")
+            val thumb = entry.optString("thumbnail", "")
+            if (thumb.startsWith("http")) outThumb(thumb)
+            val durMs = entry.optInt("duration", 0)
+            if (durMs > 0) outDuration((durMs / 1000).coerceAtLeast(1))
+
+            if (vUrl.startsWith("http") && (vUrl.contains(".mp4") || !vUrl.contains(".m3u8"))) {
+                val h = entry.optInt("height", 0)
+                val w = entry.optInt("width", 0)
+                val minDim = if (h > 0 && w > 0) minOf(h, w) else guessHeightFromPinterestUrl(vUrl)
+                val height = when {
+                    key.contains("1080") || minDim >= 1000 -> 1080
+                    key.contains("720") || minDim >= 700 -> 720
+                    key.contains("480") || minDim >= 450 -> 480
+                    minDim > 0 -> minDim
+                    else -> 720
+                }
+                val label = when {
+                    height >= 1080 -> "1080p Full HD"
+                    height >= 720 -> "720p HD"
+                    height >= 480 -> "480p SD"
+                    else -> "${height}p Hemat"
+                }
+                outVideos.add(Triple(height, label, vUrl))
+            }
+        }
+    }
+
+    private fun guessHeightFromPinterestUrl(url: String): Int {
+        val lower = url.lowercase()
+        return when {
+            lower.contains("1080p") -> 1080
+            lower.contains("720p") || lower.contains("/mc/720p/") -> 720
+            lower.contains("480p") -> 480
+            lower.contains("expmp4") -> 720
+            else -> 480
+        }
+    }
+
+    private fun resolveBstation(url: String): ResolvedMedia {
+        val lower = url.lowercase()
+        return if (lower.contains("bilibili.com")) {
+            resolveBilibiliMain(url)
+        } else {
+            resolveBstationGlobal(url)
+        }
+    }
+
+    private fun resolveBstationGlobal(url: String): ResolvedMedia {
+        val bstationHeaders = mapOf(
+            "User-Agent" to DESKTOP_USER_AGENT,
+            "Referer" to "https://www.bilibili.tv/",
+            "Origin" to "https://www.bilibili.tv"
+        )
+
+        val aidMatch = Regex("/video/(\\d+)").find(url)?.groupValues?.getOrNull(1)
+        val epMatch = Regex("/play/\\d+/(\\d+)").find(url)?.groupValues?.getOrNull(1)
+        val seasonMatch = Regex("/play/(\\d+)").find(url)?.groupValues?.getOrNull(1)
+
+        // Fetch page metadata for title, cover, author
+        val pageHtml = runCatching { fetchText(url, DESKTOP_USER_AGENT) }.getOrDefault("")
+        var title = extractMetaContent(pageHtml, "og:title")?.let(::unescapeHtml)
+            ?.replace(Regex("\\s*-\\s*Bstation.*$", RegexOption.IGNORE_CASE), "")
+            ?.ifBlank { null }
+            ?: "Video Bstation"
+        var thumb = extractMetaContent(pageHtml, "og:image")?.let(::unescapeHtml)
+        var authorName = "Kreator Bstation"
+
+        val videoOptions = mutableListOf<QualityOption>()
+        val audioOptions = mutableListOf<QualityOption>()
+
+        // Try Bstation UGC / OGV playurl API
+        val playApiUrl = when {
+            !aidMatch.isNullOrBlank() ->
+                "https://api.bilibili.tv/intl/gateway/web/playurl?s_locale=id_ID&platform=web&aid=$aidMatch&qn=64&type=0&device=wap&tf=0"
+            !epMatch.isNullOrBlank() ->
+                "https://api.bilibili.tv/intl/gateway/web/playurl?s_locale=id_ID&platform=web&ep_id=$epMatch&qn=64&type=0&device=wap&tf=0"
+            else -> null
+        }
+
+        if (playApiUrl != null) {
+            val apiJson = runCatching {
+                fetchTextWithHeaders(playApiUrl, bstationHeaders)
+            }.getOrDefault("")
+
+            if (apiJson.isNotBlank()) {
+                val root = JSONObject(apiJson)
+                if (root.optInt("code", -1) == 0) {
+                    val playurl = root.optJSONObject("data")?.optJSONObject("playurl")
+                    if (playurl != null) {
+                        val durMs = playurl.optInt("duration", 0)
+                        val audioArr = playurl.optJSONArray("audio_resource")
+                        var bestAudioUrl: String? = null
+                        var bestAudioSize: Long? = null
+                        if (audioArr != null && audioArr.length() > 0) {
+                            var maxAudioQ = -1
+                            for (i in 0 until audioArr.length()) {
+                                val aObj = audioArr.getJSONObject(i)
+                                val q = aObj.optInt("quality", 0)
+                                val aUrl = aObj.optString("url", "")
+                                    .ifBlank { aObj.optJSONArray("backup_url")?.optString(0, "").orEmpty() }
+                                if (aUrl.startsWith("http") && q >= maxAudioQ) {
+                                    maxAudioQ = q
+                                    bestAudioUrl = aUrl
+                                    bestAudioSize = aObj.optLong("size", 0L).takeIf { it > 0 }
+                                }
+                            }
+                        }
+
+                        if (!bestAudioUrl.isNullOrBlank()) {
+                            audioOptions += QualityOption(
+                                id = "bst_audio_hq",
+                                format = MediaFormat.MP3,
+                                label = "192 kbps Audio Asli",
+                                subLabel = "M4A • Audio Bstation Tanpa Watermark",
+                                resolutionOrBitrate = "192k",
+                                downloadUrl = bestAudioUrl,
+                                fileExtension = "m4a",
+                                estimatedSizeBytes = bestAudioSize,
+                                isNoWatermark = true,
+                                requestHeaders = bstationHeaders,
+                                isRecommended = true
+                            )
+                        }
+
+                        val videoArr = playurl.optJSONArray("video")
+                        if (videoArr != null) {
+                            val parsedStreams = mutableListOf<Triple<Int, String, QualityOption>>()
+                            for (i in 0 until videoArr.length()) {
+                                val vItem = videoArr.getJSONObject(i)
+                                val streamInfo = vItem.optJSONObject("stream_info")
+                                val vRes = vItem.optJSONObject("video_resource") ?: continue
+                                val vUrl = vRes.optString("url", "")
+                                    .ifBlank { vRes.optJSONArray("backup_url")?.optString(0, "").orEmpty() }
+                                if (!vUrl.startsWith("http")) continue
+
+                                val qn = streamInfo?.optInt("quality", 0) ?: 0
+                                val desc = streamInfo?.optString("desc_words", "").orEmpty()
+                                val vSize = vRes.optLong("size", 0L).takeIf { it > 0 }
+                                val totalSize = if (vSize != null && bestAudioSize != null) vSize + bestAudioSize else vSize
+
+                                val label = when {
+                                    desc.contains("1080") || qn >= 80 -> "1080p Full HD"
+                                    desc.contains("720") || qn >= 64 -> "720p HD"
+                                    desc.contains("480") || qn >= 32 -> "480p SD"
+                                    desc.contains("360") || qn >= 16 -> "360p Hemat"
+                                    desc.isNotBlank() -> desc
+                                    else -> "HD"
+                                }
+                                val resTag = label.substringBefore(" ")
+                                parsedStreams.add(
+                                    Triple(
+                                        qn,
+                                        label,
+                                        QualityOption(
+                                            id = "bst_vid_$i",
+                                            format = MediaFormat.MP4,
+                                            label = label,
+                                            subLabel = "MP4 • Tanpa Watermark",
+                                            resolutionOrBitrate = resTag,
+                                            downloadUrl = vUrl,
+                                            fileExtension = "mp4",
+                                            estimatedSizeBytes = totalSize,
+                                            isNoWatermark = true,
+                                            separateAudioUrlForMuxing = bestAudioUrl,
+                                            requestHeaders = bstationHeaders,
+                                            isRecommended = false
+                                        )
+                                    )
+                                )
+                            }
+
+                            val sorted = parsedStreams
+                                .sortedByDescending { it.first }
+                                .distinctBy { it.second }
+                            sorted.forEachIndexed { idx, (_, _, opt) ->
+                                videoOptions += opt.copy(isRecommended = idx == 0)
+                            }
+                        }
+
+                        if (durMs > 0 && videoOptions.isNotEmpty() && audioOptions.isEmpty()) {
+                            audioOptions += QualityOption(
+                                id = "bst_audio_extract",
+                                format = MediaFormat.MP3,
+                                label = "192 kbps Audio HQ",
+                                subLabel = "M4A • Ekstrak Audio Bstation",
+                                resolutionOrBitrate = "192k",
+                                downloadUrl = videoOptions.first().downloadUrl,
+                                fileExtension = "m4a",
+                                isNoWatermark = true,
+                                requiresAudioExtraction = true,
+                                requestHeaders = bstationHeaders,
+                                isRecommended = true
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan HTML for any embedded playurl / mp4 fallback if API yielded nothing
+        if (videoOptions.isEmpty() && pageHtml.isNotBlank()) {
+            val mp4Match = Regex("https?:\\\\?/\\\\?/[^\"'\\s<>]+\\.mp4[^\"'\\s<>]*").find(pageHtml)
+            if (mp4Match != null) {
+                val directMp4 = unescapeJsonUrl(mp4Match.value)
+                videoOptions += QualityOption(
+                    id = "bst_html_mp4",
+                    format = MediaFormat.MP4,
+                    label = "720p HD",
+                    subLabel = "MP4 • Tanpa Watermark",
+                    resolutionOrBitrate = "720p",
+                    downloadUrl = directMp4,
+                    fileExtension = "mp4",
+                    isNoWatermark = true,
+                    requestHeaders = bstationHeaders,
+                    isRecommended = true
+                )
+                audioOptions += QualityOption(
+                    id = "bst_html_audio",
+                    format = MediaFormat.MP3,
+                    label = "192 kbps Audio HQ",
+                    subLabel = "M4A • Ekstrak Audio",
+                    resolutionOrBitrate = "192k",
+                    downloadUrl = directMp4,
+                    fileExtension = "m4a",
+                    isNoWatermark = true,
+                    requiresAudioExtraction = true,
+                    requestHeaders = bstationHeaders,
+                    isRecommended = true
+                )
+            }
+        }
+
+        if (videoOptions.isEmpty()) {
+            val detailHint = if (seasonMatch != null) {
+                "Episode anime Bstation ini terkunci VIP/DRM wilayah. Untuk video kreator Bstation publik bisa langsung diunduh, atau gunakan server Cobalt di Setelan."
+            } else {
+                "Video Bstation ini bersifat privat/terkunci wilayah atau memerlukan server Cobalt di Setelan."
+            }
+            throw IllegalStateException(detailHint)
+        }
+
+        val imageOptions = if (!thumb.isNullOrBlank()) {
+            listOf(
+                QualityOption(
+                    id = "bst_cover",
+                    format = MediaFormat.IMAGE,
+                    label = "Sampul Video (HD)",
+                    subLabel = "JPG • Thumbnail Resolusi Asli",
+                    resolutionOrBitrate = "Cover",
+                    downloadUrl = thumb,
+                    fileExtension = guessImageExtension(thumb),
+                    isNoWatermark = true,
+                    previewUrl = thumb,
+                    isRecommended = true
+                )
+            )
+        } else emptyList()
+
+        return ResolvedMedia(
+            originalUrl = url,
+            platform = SocialPlatform.BSTATION,
+            title = title.take(120),
+            authorName = authorName,
+            thumbnailUrl = thumb,
+            videoOptions = videoOptions,
+            audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            isNoWatermarkVerified = true,
+            sourceEngine = "Bstation Direct No-WM"
+        )
+    }
+
+    private fun resolveBilibiliMain(url: String): ResolvedMedia {
+        val biliHeaders = mapOf(
+            "User-Agent" to DESKTOP_USER_AGENT,
+            "Referer" to "https://www.bilibili.com/"
+        )
+
+        val bvid = Regex("(BV[0-9A-Za-z]+)").find(url)?.groupValues?.getOrNull(1)
+        val aid = Regex("/video/av(\\d+)").find(url)?.groupValues?.getOrNull(1)
+        if (bvid == null && aid == null) {
+            throw IllegalArgumentException("Format tautan Bilibili tidak dikenali. Gunakan tautan /video/BV...")
+        }
+
+        val viewParam = if (bvid != null) "bvid=$bvid" else "aid=$aid"
+        val viewJson = fetchTextWithHeaders("https://api.bilibili.com/x/web-interface/view?$viewParam", biliHeaders)
+        val viewRoot = JSONObject(viewJson)
+        if (viewRoot.optInt("code", -1) != 0) {
+            throw IllegalStateException("Video Bilibili tidak ditemukan atau memerlukan login.")
+        }
+
+        val data = viewRoot.getJSONObject("data")
+        val title = data.optString("title", "Video Bilibili")
+        val thumb = data.optString("pic", "").replace("http://", "https://").takeIf { it.isNotBlank() }
+        val duration = data.optInt("duration", 0).takeIf { it > 0 }
+        val author = data.optJSONObject("owner")?.optString("name", "Kreator Bilibili") ?: "Kreator Bilibili"
+        val cid = data.optLong("cid", 0L)
+        val resolvedBvid = data.optString("bvid", bvid ?: "")
+
+        val videoOptions = mutableListOf<QualityOption>()
+        val audioOptions = mutableListOf<QualityOption>()
+
+        // 1) Try DASH streams (1080p, 720p, 480p) + Audio track
+        runCatching {
+            val dashJson = fetchTextWithHeaders(
+                "https://api.bilibili.com/x/player/playurl?bvid=$resolvedBvid&cid=$cid&qn=80&fnval=16&fourk=1",
+                biliHeaders
+            )
+            val dashRoot = JSONObject(dashJson)
+            if (dashRoot.optInt("code", -1) == 0) {
+                val dash = dashRoot.optJSONObject("data")?.optJSONObject("dash")
+                val dashAudioArr = dash?.optJSONArray("audio")
+                val bestAudioUrl = dashAudioArr?.optJSONObject(0)?.let { a ->
+                    a.optString("baseUrl", "").ifBlank { a.optString("base_url", "") }
+                }?.takeIf { it.startsWith("http") }
+
+                if (!bestAudioUrl.isNullOrBlank()) {
+                    audioOptions += QualityOption(
+                        id = "bili_audio_dash",
+                        format = MediaFormat.MP3,
+                        label = "192 kbps Audio Asli",
+                        subLabel = "M4A • Audio Bilibili Tanpa Watermark",
+                        resolutionOrBitrate = "192k",
+                        downloadUrl = bestAudioUrl,
+                        fileExtension = "m4a",
+                        isNoWatermark = true,
+                        requestHeaders = biliHeaders,
+                        isRecommended = true
+                    )
+                }
+
+                val dashVideoArr = dash?.optJSONArray("video")
+                if (dashVideoArr != null) {
+                    val candidates = mutableListOf<Triple<Int, String, QualityOption>>()
+                    for (i in 0 until dashVideoArr.length()) {
+                        val vObj = dashVideoArr.getJSONObject(i)
+                        val codecId = vObj.optInt("codecid", 7)
+                        val idQn = vObj.optInt("id", 0)
+                        val vUrl = vObj.optString("baseUrl", "").ifBlank { vObj.optString("base_url", "") }
+                        if (!vUrl.startsWith("http")) continue
+                        val height = vObj.optInt("height", 0)
+                        val label = when {
+                            height >= 1080 || idQn >= 80 -> "1080p Full HD"
+                            height >= 720 || idQn >= 64 -> "720p HD"
+                            height >= 480 || idQn >= 32 -> "480p SD"
+                            else -> "360p Hemat"
+                        }
+                        // Prefer AVC (codecid == 7) over HEVC/AV1 for maximum device compatibility
+                        val score = idQn * 10 + if (codecId == 7) 5 else 0
+                        candidates.add(
+                            Triple(
+                                score,
+                                label,
+                                QualityOption(
+                                    id = "bili_dash_$i",
+                                    format = MediaFormat.MP4,
+                                    label = label,
+                                    subLabel = "MP4 • Tanpa Watermark",
+                                    resolutionOrBitrate = label.substringBefore(" "),
+                                    downloadUrl = vUrl,
+                                    fileExtension = "mp4",
+                                    isNoWatermark = true,
+                                    separateAudioUrlForMuxing = bestAudioUrl,
+                                    requestHeaders = biliHeaders
+                                )
+                            )
+                        )
+                    }
+                    candidates
+                        .sortedByDescending { it.first }
+                        .distinctBy { it.second }
+                        .forEachIndexed { idx, (_, _, opt) ->
+                            videoOptions += opt.copy(isRecommended = idx == 0)
+                        }
+                }
+            }
+        }
+
+        // 2) Single muxed MP4 fallback (platform=html5)
+        if (videoOptions.isEmpty()) {
+            val mp4Json = fetchTextWithHeaders(
+                "https://api.bilibili.com/x/player/playurl?bvid=$resolvedBvid&cid=$cid&qn=80&fnval=0&platform=html5&high_quality=1",
+                biliHeaders
+            )
+            val durl = JSONObject(mp4Json).optJSONObject("data")?.optJSONArray("durl")
+            val mp4Url = durl?.optJSONObject(0)?.optString("url", "").orEmpty()
+            if (mp4Url.startsWith("http")) {
+                videoOptions += QualityOption(
+                    id = "bili_mp4_single",
+                    format = MediaFormat.MP4,
+                    label = "720p HD",
+                    subLabel = "MP4 • Tanpa Watermark",
+                    resolutionOrBitrate = "720p",
+                    downloadUrl = mp4Url,
+                    fileExtension = "mp4",
+                    isNoWatermark = true,
+                    requestHeaders = biliHeaders,
+                    isRecommended = true
+                )
+                audioOptions += QualityOption(
+                    id = "bili_audio_extract",
+                    format = MediaFormat.MP3,
+                    label = "192 kbps Audio HQ",
+                    subLabel = "M4A • Ekstrak Audio",
+                    resolutionOrBitrate = "192k",
+                    downloadUrl = mp4Url,
+                    fileExtension = "m4a",
+                    isNoWatermark = true,
+                    requiresAudioExtraction = true,
+                    requestHeaders = biliHeaders,
+                    isRecommended = true
+                )
+            }
+        }
+
+        if (videoOptions.isEmpty()) {
+            throw IllegalStateException("Stream video Bilibili tidak dapat diakses.")
+        }
+
+        val imageOptions = if (!thumb.isNullOrBlank()) {
+            listOf(
+                QualityOption(
+                    id = "bili_cover",
+                    format = MediaFormat.IMAGE,
+                    label = "Sampul Video (HD)",
+                    subLabel = "JPG • Thumbnail Resolusi Asli",
+                    resolutionOrBitrate = "Cover",
+                    downloadUrl = thumb,
+                    fileExtension = guessImageExtension(thumb),
+                    isNoWatermark = true,
+                    previewUrl = thumb,
+                    isRecommended = true
+                )
+            )
+        } else emptyList()
+
+        return ResolvedMedia(
+            originalUrl = url,
+            platform = SocialPlatform.BSTATION,
+            title = title.take(120),
+            authorName = author,
+            thumbnailUrl = thumb,
+            durationSeconds = duration,
+            videoOptions = videoOptions,
+            audioOptions = audioOptions,
+            imageOptions = imageOptions,
+            isNoWatermarkVerified = true,
+            sourceEngine = "Bilibili Direct No-WM"
+        )
     }
 
     private fun resolveTikTok(url: String): ResolvedMedia {
@@ -161,7 +910,6 @@ class MediaResolver(
         val hdSize = data.optLong("hd_size", 0L).takeIf { it > 0 }
         val sdSize = data.optLong("size", 0L).takeIf { it > 0 }
 
-        // Parse slideshow / photo mode images
         val rawImages = data.optJSONArray("images")
         val slideImageUrls = mutableListOf<String>()
         if (rawImages != null) {
@@ -358,7 +1106,6 @@ class MediaResolver(
             }
         }
 
-        // Collect all photo/carousel URLs from embed JSON and HTML
         val imageUrls = mutableListOf<String>()
         Regex("\"display_url\"\\s*:\\s*\"([^\"]+)\"").findAll(html).forEach { match ->
             val decoded = unescapeJsonUrl(match.groupValues[1])
@@ -369,9 +1116,8 @@ class MediaResolver(
             if (decoded.startsWith("http")) imageUrls.add(decoded)
         }
 
-        var fallbackHtml = ""
         if (videoUrls.isEmpty() && imageUrls.isEmpty()) {
-            fallbackHtml = fetchText("https://www.instagram.com/p/$shortcode/", MOBILE_USER_AGENT)
+            val fallbackHtml = fetchText("https://www.instagram.com/p/$shortcode/", MOBILE_USER_AGENT)
             extractMetaContent(fallbackHtml, "og:video")?.let { ogVideo ->
                 videoUrls.add("720p HD" to unescapeHtml(ogVideo))
             }
@@ -771,7 +1517,6 @@ class MediaResolver(
             }
         }
 
-        // Gallery images
         val mediaMetadata = postData.optJSONObject("media_metadata")
         if (mediaMetadata != null) {
             val keys = mediaMetadata.keys()
@@ -798,7 +1543,6 @@ class MediaResolver(
             }
         }
 
-        // Single image post
         val destUrl = postData.optString("url_overridden_by_dest", "")
         if (imageOptions.isEmpty() && destUrl.lowercase().matches(Regex(".*\\.(jpg|jpeg|png|webp|gif)(\\?.*)?$"))) {
             val cleanImg = unescapeHtml(destUrl)
@@ -1272,13 +2016,22 @@ class MediaResolver(
     }
 
     private fun fetchText(url: String, userAgent: String): String {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent)
-            .header("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
-            .get()
-            .build()
-        return client.newCall(req).execute().use { resp ->
+        return fetchTextWithHeaders(
+            url,
+            mapOf(
+                "User-Agent" to userAgent,
+                "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
+            )
+        )
+    }
+
+    private fun fetchTextWithHeaders(url: String, headers: Map<String, String>): String {
+        val builder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        if (!headers.containsKey("User-Agent")) {
+            builder.header("User-Agent", DESKTOP_USER_AGENT)
+        }
+        return client.newCall(builder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Gagal mengakses tautan (HTTP ${resp.code})")
             }

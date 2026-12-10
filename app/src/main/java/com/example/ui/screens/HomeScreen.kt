@@ -305,7 +305,7 @@ private fun HeroBannerCard() {
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("MP4 HD", "MP3 Audio", "Foto & Slide", "Foto Live", "Tanpa WM").forEach { tag ->
+                    listOf("TikTok", "IG", "Pinterest", "Bstation", "MP4 / MP3", "Foto Live").forEach { tag ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
@@ -527,7 +527,8 @@ private fun ActiveDownloadsBanner(
                     (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
                 } else 0f
                 val isProcessing = item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
-                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
+                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name ||
+                    item.status == DownloadStatus.MUXING_VIDEO.name
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -548,6 +549,7 @@ private fun ActiveDownloadsBanner(
                             text = when (item.status) {
                                 DownloadStatus.EXTRACTING_AUDIO.name -> "Ekstrak Audio…"
                                 DownloadStatus.BUILDING_LIVE_PHOTO.name -> "Merakit Foto Live…"
+                                DownloadStatus.MUXING_VIDEO.name -> "Gabung Video & Audio…"
                                 else -> formatSpeed(item.speedBytesPerSec)
                             },
                             style = MaterialTheme.typography.labelSmall,

@@ -5,6 +5,8 @@ import java.util.Locale
 enum class SocialPlatform(val displayName: String, val shortLabel: String) {
     TIKTOK("TikTok", "TT"),
     INSTAGRAM("Instagram", "IG"),
+    PINTEREST("Pinterest", "PIN"),
+    BSTATION("Bstation / Bilibili", "BILI"),
     X_TWITTER("X / Twitter", "X"),
     REDDIT("Reddit", "RD"),
     FACEBOOK("Facebook", "FB"),
@@ -25,6 +27,7 @@ enum class DownloadStatus {
     DOWNLOADING,
     EXTRACTING_AUDIO,
     BUILDING_LIVE_PHOTO,
+    MUXING_VIDEO,
     COMPLETED,
     FAILED,
     CANCELLED
@@ -48,6 +51,8 @@ data class QualityOption(
     val isNoWatermark: Boolean = true,
     val requiresAudioExtraction: Boolean = false,
     val stillImageUrlForLivePhoto: String? = null,
+    val separateAudioUrlForMuxing: String? = null,
+    val requestHeaders: Map<String, String> = emptyMap(),
     val previewUrl: String? = null,
     val isRecommended: Boolean = false
 )

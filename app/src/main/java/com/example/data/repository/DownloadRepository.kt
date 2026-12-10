@@ -106,6 +106,15 @@ class DownloadRepository(
                             speedBytesPerSec = 0L,
                             status = DownloadStatus.BUILDING_LIVE_PHOTO.name
                         )
+                    },
+                    onMuxingVideo = {
+                        dao.updateProgress(
+                            id = downloadId,
+                            downloadedBytes = entity.totalBytes,
+                            totalBytes = entity.totalBytes,
+                            speedBytesPerSec = 0L,
+                            status = DownloadStatus.MUXING_VIDEO.name
+                        )
                     }
                 )
                 dao.markCompleted(

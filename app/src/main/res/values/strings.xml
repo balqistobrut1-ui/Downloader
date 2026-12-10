@@ -5,8 +5,8 @@
     <string name="nav_settings">Setelan</string>
     <string name="hero_badge">TANPA WATERMARK • MULTI-THREAD</string>
     <string name="hero_title">Simpan Video, Foto &amp; Audio</string>
-    <string name="hero_subtitle">TikTok, Instagram, X, Reddit, dan tautan langsung dalam MP4 HD, MP3, Gambar/Carousel, serta Foto Live.</string>
-    <string name="link_input_hint">Tempel tautan TikTok, IG, X, atau media…</string>
+    <string name="hero_subtitle">TikTok, IG, Pinterest, Bstation/Bilibili, X &amp; Reddit dalam MP4 HD, MP3, Gambar, serta Foto Live.</string>
+    <string name="link_input_hint">Tempel tautan TikTok, IG, Pin, Bstation, X…</string>
     <string name="action_paste">Tempel</string>
     <string name="action_clear">Hapus</string>
     <string name="action_analyze">Analisis Tautan</string>
@@ -21,6 +21,6 @@
     <string name="badge_hd">HD</string>
     <string name="library_title">Riwayat Unduhan</string>
     <string name="library_empty_title">Belum Ada Unduhan</string>
-    <string name="library_empty_subtitle">Tempel tautan dari TikTok, Instagram, atau X di tab Unduh untuk mulai menyimpan video, foto, atau audio.</string>
+    <string name="library_empty_subtitle">Tempel tautan dari TikTok, IG, Pinterest, atau Bstation di tab Unduh untuk mulai menyimpan.</string>
     <string name="settings_title">Pengaturan Mesin</string>
 </resources>

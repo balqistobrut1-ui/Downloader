@@ -99,7 +99,8 @@ fun LibraryScreen(
                 it.status == DownloadStatus.DOWNLOADING.name ||
                     it.status == DownloadStatus.QUEUED.name ||
                     it.status == DownloadStatus.EXTRACTING_AUDIO.name ||
-                    it.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
+                    it.status == DownloadStatus.BUILDING_LIVE_PHOTO.name ||
+                    it.status == DownloadStatus.MUXING_VIDEO.name
             }
             LibraryFilter.VIDEO -> downloads.filter { it.format == MediaFormat.MP4.name }
             LibraryFilter.IMAGE -> downloads.filter { it.format == MediaFormat.IMAGE.name }
@@ -231,7 +232,8 @@ private fun DownloadHistoryCard(
     val isActive = item.status == DownloadStatus.DOWNLOADING.name ||
         item.status == DownloadStatus.QUEUED.name ||
         item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
-        item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
+        item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name ||
+        item.status == DownloadStatus.MUXING_VIDEO.name
     val isCompleted = item.status == DownloadStatus.COMPLETED.name
     val isAudio = item.format == MediaFormat.MP3.name
     val isImage = item.format == MediaFormat.IMAGE.name ||
@@ -345,6 +347,7 @@ private fun DownloadHistoryCard(
                             DownloadStatus.CANCELLED.name -> "Dibatalkan"
                             DownloadStatus.EXTRACTING_AUDIO.name -> "Mengekstrak trek audio HQ…"
                             DownloadStatus.BUILDING_LIVE_PHOTO.name -> "Merakit Foto Live Android…"
+                            DownloadStatus.MUXING_VIDEO.name -> "Menggabungkan video & audio HD…"
                             else -> "${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)} • ${formatSpeed(item.speedBytesPerSec)}"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -371,7 +374,8 @@ private fun DownloadHistoryCard(
                     (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
                 } else 0f
                 val isProcessing = item.status == DownloadStatus.EXTRACTING_AUDIO.name ||
-                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name
+                    item.status == DownloadStatus.BUILDING_LIVE_PHOTO.name ||
+                    item.status == DownloadStatus.MUXING_VIDEO.name
                 if (isProcessing || item.totalBytes <= 0L) {
                     LinearProgressIndicator(
                         modifier = Modifier
