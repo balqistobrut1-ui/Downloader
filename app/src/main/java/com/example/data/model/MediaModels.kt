@@ -11,6 +11,7 @@ enum class SocialPlatform(val displayName: String, val shortLabel: String) {
     REDDIT("Reddit", "RD"),
     FACEBOOK("Facebook", "FB"),
     YOUTUBE("YouTube", "YT"),
+    ADULT_VIDEO("Situs Video Dewasa", "18+"),
     DIRECT_MEDIA("Tautan Langsung", "URL"),
     UNKNOWN("Web Media", "WEB")
 }
