@@ -43,9 +43,21 @@ class MediaResolver(
             return if (matcher.find()) matcher.group(1)?.trimEnd('.', ',', ')', '"', '\'') else null
         }
 
+        private val ADULT_VIDEO_HOSTS = setOf(
+            "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com",
+            "redtube.com", "youporn.com", "spankbang.com", "tube8.com"
+        )
+
+        private fun isAdultVideoHost(url: String): Boolean {
+            val host = runCatching { java.net.URI(url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+                ?: return false
+            return ADULT_VIDEO_HOSTS.any { host == it || host.endsWith(".$it") }
+        }
+
         fun detectPlatform(url: String): SocialPlatform {
             val lower = url.lowercase()
             return when {
+                isAdultVideoHost(url) -> SocialPlatform.ADULT_VIDEO
                 lower.contains("tiktok.com") -> SocialPlatform.TIKTOK
                 lower.contains("instagram.com") || lower.contains("instagr.am") -> SocialPlatform.INSTAGRAM
                 lower.contains("pinterest.") || lower.contains("pin.it") -> SocialPlatform.PINTEREST
@@ -80,6 +92,7 @@ class MediaResolver(
                         SocialPlatform.PINTEREST,
                         SocialPlatform.BSTATION,
                         SocialPlatform.X_TWITTER,
+                        SocialPlatform.ADULT_VIDEO,
                         SocialPlatform.UNKNOWN
                     )
                 ) {
@@ -97,6 +110,7 @@ class MediaResolver(
                     SocialPlatform.X_TWITTER -> resolveTwitter(expandedUrl)
                     SocialPlatform.REDDIT -> resolveReddit(expandedUrl)
                     SocialPlatform.DIRECT_MEDIA -> resolveDirectMedia(expandedUrl)
+                    SocialPlatform.ADULT_VIDEO -> resolveAdultVideo(expandedUrl)
                     SocialPlatform.FACEBOOK, SocialPlatform.YOUTUBE, SocialPlatform.UNKNOWN ->
                         resolveGenericOrOpenGraph(expandedUrl, platform)
                 }
@@ -1894,6 +1908,19 @@ class MediaResolver(
                 ),
                 isNoWatermarkVerified = true,
                 sourceEngine = "Direct HTTP"
+            )
+        }
+    }
+
+    private fun resolveAdultVideo(url: String): ResolvedMedia {
+        return runCatching {
+            resolveGenericOrOpenGraph(url, SocialPlatform.ADULT_VIDEO)
+        }.getOrElse {
+            throw IllegalStateException(
+                "Situs video terdeteksi, tetapi tautan media publik tidak tersedia. " +
+                    "Coba atur server Cobalt yang mendukung situs ini di Setelan. " +
+                    "Konten privat, berbayar, atau dilindungi DRM tidak dapat diekstrak.",
+                it
             )
         }
     }
