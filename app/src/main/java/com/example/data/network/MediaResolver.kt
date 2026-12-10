@@ -45,7 +45,9 @@ class MediaResolver(
 
         private val ADULT_VIDEO_HOSTS = setOf(
             "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com",
-            "redtube.com", "youporn.com", "spankbang.com", "tube8.com"
+            "redtube.com", "youporn.com", "spankbang.com", "tube8.com",
+            "eporner.com", "hclips.com", "motherless.com", "porntrex.com",
+            "beeg.com", "rule34video.com"
         )
 
         private fun isAdultVideoHost(url: String): Boolean {
@@ -99,7 +101,11 @@ class MediaResolver(
                     val cobaltResult = runCatching {
                         resolveViaCobalt(expandedUrl, platform, customCobaltUrl)
                     }.getOrNull()
-                    if (cobaltResult != null) return@runCatching cobaltResult
+                    // Adult-site endpoints sometimes return only a poster/image picker.
+                    // Keep looking for a real video stream instead of treating that as success.
+                    if (cobaltResult != null &&
+                        (platform != SocialPlatform.ADULT_VIDEO || cobaltResult.videoOptions.isNotEmpty())
+                    ) return@runCatching cobaltResult
                 }
 
                 when (platform) {
@@ -1925,12 +1931,32 @@ class MediaResolver(
         }
     }
 
+    private fun extractPublicVideoSource(pageUrl: String, html: String): String? {
+        val sourcePatterns = listOf(
+            Regex("""<video\\b[^>]*\\bsrc\\s*=\\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<source\\b[^>]*\\bsrc\\s*=\\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""["'](?:contentUrl|videoUrl|file)["']\\s*:\\s*["'](https?://[^"']+\\.(?:mp4|webm)(?:\\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
+        )
+        for (pattern in sourcePatterns) {
+            val raw = pattern.find(html)?.groupValues?.getOrNull(1) ?: continue
+            val candidate = unescapeHtml(unescapeJsonUrl(raw)).trim()
+            val absolute = runCatching { java.net.URL(java.net.URL(pageUrl), candidate).toString() }
+                .getOrDefault(candidate)
+            val path = runCatching { java.net.URI(absolute).path.lowercase() }.getOrDefault("")
+            if ((path.endsWith(".mp4") || path.endsWith(".webm")) &&
+                absolute.startsWith("https://", ignoreCase = true)
+            ) return absolute
+        }
+        return null
+    }
+
     private fun resolveGenericOrOpenGraph(url: String, platform: SocialPlatform): ResolvedMedia {
         val html = fetchText(url, MOBILE_USER_AGENT)
         val ogVideo = extractMetaContent(html, "og:video:secure_url")
             ?: extractMetaContent(html, "og:video")
             ?: Regex("\"(?:hd_src_no_ratelimit|hd_src|sd_src|playable_url_quality_hd|playable_url)\"\\s*:\\s*\"([^\"]+)\"")
                 .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeJsonUrl)
+            ?: if (platform == SocialPlatform.ADULT_VIDEO) extractPublicVideoSource(url, html) else null
 
         val ogImage = extractMetaContent(html, "og:image:secure_url")
             ?: extractMetaContent(html, "og:image")
