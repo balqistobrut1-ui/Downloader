@@ -1933,9 +1933,9 @@ class MediaResolver(
 
     private fun extractPublicVideoSource(pageUrl: String, html: String): String? {
         val sourcePatterns = listOf(
-            Regex("""<video\\b[^>]*\\bsrc\\s*=\\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
-            Regex("""<source\\b[^>]*\\bsrc\\s*=\\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
-            Regex("""["'](?:contentUrl|videoUrl|file)["']\\s*:\\s*["'](https?://[^"']+\\.(?:mp4|webm)(?:\\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
+            Regex("""<video\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<source\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""["'](?:contentUrl|videoUrl|file)["']\s*:\s*["'](https?://[^"']+\.(?:mp4|webm)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
         )
         for (pattern in sourcePatterns) {
             val raw = pattern.find(html)?.groupValues?.getOrNull(1) ?: continue
